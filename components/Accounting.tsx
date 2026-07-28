@@ -10,7 +10,7 @@ interface AccountingProps {
 }
 
 type DrillDownView = 'REVENUE' | 'PURCHASES' | 'EXPENSES' | 'PROFIT' | 'COLLECTED' | 'GIVEN' | null;
-type ReportTab = 'GENERAL' | 'PL' | 'BALANCE_SHEET';
+type ReportTab = 'GENERAL' | 'PL' | 'BALANCE_SHEET' | 'GST';
 
 interface UnifiedLedgerEntry {
   id: string;
@@ -25,6 +25,8 @@ interface UnifiedLedgerEntry {
 const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
   const [detailView, setDetailView] = useState<DrillDownView>(null);
   const [activeReport, setActiveReport] = useState<ReportTab>('GENERAL');
+  const [gstMonth, setGstMonth] = useState(new Date().getMonth());
+  const [gstYear, setGstYear] = useState(new Date().getFullYear());
 
   useEffect(() => {
     if (initialFilter) {
@@ -57,19 +59,65 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
   };
 
   const exportToExcel = () => {
-    const exportData = data.transactions.map(t => ({
-      'Date': new Date(t.date).toLocaleDateString(),
-      'Category': t.category,
-      'Description': t.description,
-      'Type': t.type,
-      'Debit (-)': t.type === 'DEBIT' ? t.amount : 0,
-      'Credit (+)': t.type === 'CREDIT' ? t.amount : 0
-    }));
+    let exportData: any[] = [];
+    let fileName = '';
+    let sheetName = '';
+
+    if (activeReport === 'GST') {
+      const filterInvs = (type: 'SALE' | 'PURCHASE') => data.invoices.filter(i => {
+        const d = new Date(i.date);
+        return i.type === type && d.getMonth() === gstMonth && d.getFullYear() === gstYear;
+      });
+
+      const sales = filterInvs('SALE');
+      const purchases = filterInvs('PURCHASE');
+
+      exportData = sales.map(i => ({
+        'Type': 'Sale',
+        'Invoice No': i.invoiceNo,
+        'Date': new Date(i.date).toLocaleDateString(),
+        'Party': i.partyName,
+        'GSTIN': i.partyGstin || 'B2C',
+        'Taxable Value': i.items.reduce((acc, it) => acc + it.amount, 0),
+        'CGST': i.items.reduce((acc, it) => acc + (it.cgst || 0), 0),
+        'SGST': i.items.reduce((acc, it) => acc + (it.sgst || 0), 0),
+        'IGST': i.items.reduce((acc, it) => acc + (it.igst || 0), 0),
+        'Total': i.grandTotal
+      }));
+
+      const purchaseRows = purchases.map(i => ({
+        'Type': 'Purchase',
+        'Invoice No': i.invoiceNo,
+        'Date': new Date(i.date).toLocaleDateString(),
+        'Party': i.partyName,
+        'GSTIN': i.partyGstin || 'Unregistered',
+        'Taxable Value': i.items.reduce((acc, it) => acc + it.amount, 0),
+        'CGST': i.items.reduce((acc, it) => acc + (it.cgst || 0), 0),
+        'SGST': i.items.reduce((acc, it) => acc + (it.sgst || 0), 0),
+        'IGST': i.items.reduce((acc, it) => acc + (it.igst || 0), 0),
+        'Total': i.grandTotal
+      }));
+
+      exportData = [...exportData, ...purchaseRows];
+      fileName = `GST_Report_${new Date(gstYear, gstMonth).toLocaleString('default', { month: 'short' })}_${gstYear}`;
+      sheetName = 'GST Transactions';
+    } else {
+      exportData = data.transactions.map(t => ({
+        'Date': new Date(t.date).toLocaleDateString(),
+        'Category': t.category,
+        'Description': t.description,
+        'Type': t.type,
+        'Debit (-)': t.type === 'DEBIT' ? t.amount : 0,
+        'Credit (+)': t.type === 'CREDIT' ? t.amount : 0
+      }));
+      fileName = `Usha_Ledger_${new Date().toISOString().split('T')[0]}`;
+      sheetName = 'General Ledger';
+    }
 
     const worksheet = XLSX.utils.json_to_sheet(exportData);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'General Ledger');
-    XLSX.writeFile(workbook, `Usha_Ledger_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
+    XLSX.writeFile(workbook, `${fileName}.xlsx`);
   };
 
   const detailRecords = useMemo(() => {
@@ -119,6 +167,7 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
             <button onClick={() => setActiveReport('GENERAL')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'GENERAL' ? 'bg-slate-900 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>Transactions</button>
             <button onClick={() => setActiveReport('PL')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'PL' ? 'bg-blue-600 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>Profit & Loss</button>
             <button onClick={() => setActiveReport('BALANCE_SHEET')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'BALANCE_SHEET' ? 'bg-emerald-600 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>Balance Sheet</button>
+            <button onClick={() => setActiveReport('GST')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'GST' ? 'bg-amber-500 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>GST Reports</button>
          </div>
          <div className="flex gap-4">
             <button onClick={exportToExcel} className="px-6 py-4 bg-emerald-50 text-emerald-600 text-[10px] font-black rounded-2xl uppercase tracking-widest border border-emerald-100 hover:bg-emerald-600 hover:text-white transition-all shadow-sm flex items-center gap-2"><FileSpreadsheet size={18} /> Export .xlsx</button>
@@ -136,9 +185,11 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
               </div>
               <div className="text-right">
                  <h2 className="text-2xl font-black uppercase tracking-widest text-slate-400">
-                    {activeReport === 'PL' ? 'Profit & Loss Statement' : activeReport === 'BALANCE_SHEET' ? 'Balance Sheet Snapshot' : 'General Ledger Audit'}
+                    {activeReport === 'PL' ? 'Profit & Loss Statement' : activeReport === 'BALANCE_SHEET' ? 'Balance Sheet Snapshot' : activeReport === 'GST' ? 'GST Filing Summaries' : 'General Ledger Audit'}
                  </h2>
-                 <p className="text-[10px] font-black text-slate-500 uppercase mt-2">FY {new Date().getFullYear()} - Period Real-time</p>
+                 <p className="text-[10px] font-black text-slate-500 uppercase mt-2">
+                   {activeReport === 'GST' ? `${new Date(gstYear, gstMonth).toLocaleString('default', { month: 'long' })} ${gstYear}` : `FY ${new Date().getFullYear()} - Period Real-time`}
+                 </p>
               </div>
            </div>
         </div>
@@ -262,6 +313,146 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
             <div className="p-8 bg-slate-50 rounded-[2.5rem] border border-slate-200 text-center space-y-2">
                <p className="text-[10px] font-black text-slate-400 uppercase tracking-[0.4em]">Integrated Accounting Check</p>
                <div className="flex items-center justify-center gap-3"><ShieldCheck className="text-emerald-500" size={20}/><span className="text-lg font-black text-slate-800 uppercase tracking-tighter">Vault Ledger In-Balance</span></div>
+            </div>
+          </div>
+        )}
+
+        {activeReport === 'GST' && (
+          <div className="space-y-8 max-w-5xl mx-auto">
+            <div className="flex justify-between items-center bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm no-print">
+               <div className="flex items-center gap-4">
+                  <Calculator className="text-amber-500" />
+                  <span className="font-black uppercase tracking-widest text-xs">GST Filing Period</span>
+               </div>
+               <div className="flex gap-4">
+                  <select className="bg-slate-50 border-2 border-slate-100 rounded-xl px-4 py-2 font-bold text-xs" value={gstMonth} onChange={e => setGstMonth(Number(e.target.value))}>
+                    {Array.from({length: 12}, (_, i) => <option key={i} value={i}>{new Date(0, i).toLocaleString('default', {month: 'long'})}</option>)}
+                  </select>
+                  <select className="bg-slate-50 border-2 border-slate-100 rounded-xl px-4 py-2 font-bold text-xs" value={gstYear} onChange={e => setGstYear(Number(e.target.value))}>
+                    {[2023, 2024, 2025, 2026].map(y => <option key={y} value={y}>{y}</option>)}
+                  </select>
+               </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+               {/* GSTR-1 Section */}
+               <div className="bg-white rounded-[3rem] border border-slate-200 shadow-sm p-10 space-y-8">
+                  <div className="flex items-center justify-between border-b pb-6">
+                     <div>
+                        <h3 className="text-xl font-black text-slate-900 uppercase tracking-tight">GSTR-1 Summary</h3>
+                        <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mt-1">Outward Supplies (Sales)</p>
+                     </div>
+                     <div className="p-4 bg-amber-50 text-amber-600 rounded-2xl"><TrendingUp size={24}/></div>
+                  </div>
+
+                  <div className="space-y-6">
+                     {(() => {
+                        const monthlyInvoices = data.invoices.filter(i => {
+                           const d = new Date(i.date);
+                           return i.type === 'SALE' && d.getMonth() === gstMonth && d.getFullYear() === gstYear;
+                        });
+
+                        const b2b = monthlyInvoices.filter(i => !!i.partyGstin);
+                        const b2c = monthlyInvoices.filter(i => !i.partyGstin);
+
+                        const calcGst = (invs: Invoice[]) => {
+                           let taxable = 0, cgst = 0, sgst = 0, igst = 0;
+                           invs.forEach(inv => {
+                              inv.items.forEach(item => {
+                                 taxable += item.amount;
+                                 cgst += item.cgst || 0;
+                                 sgst += item.sgst || 0;
+                                 igst += item.igst || 0;
+                              });
+                           });
+                           return { taxable, cgst, sgst, igst, total: taxable + cgst + sgst + igst };
+                        };
+
+                        const b2bStats = calcGst(b2b);
+                        const b2cStats = calcGst(b2c);
+
+                        return (
+                           <>
+                              <div className="space-y-4">
+                                 <div className="flex justify-between items-center"><span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">B2B Invoices ({b2b.length})</span><span className="font-black text-slate-900 tabular-nums">₹{b2bStats.total.toLocaleString()}</span></div>
+                                 <div className="grid grid-cols-2 gap-4"><div className="p-4 bg-slate-50 rounded-2xl"><p className="text-[8px] font-black text-slate-400 uppercase mb-1">Taxable</p><p className="font-black text-xs text-slate-700">₹{b2bStats.taxable.toLocaleString()}</p></div><div className="p-4 bg-slate-50 rounded-2xl"><p className="text-[8px] font-black text-slate-400 uppercase mb-1">Total Tax</p><p className="font-black text-xs text-blue-600">₹{(b2bStats.cgst + b2bStats.sgst + b2bStats.igst).toLocaleString()}</p></div></div>
+                              </div>
+                              <div className="space-y-4 pt-6 border-t border-slate-50">
+                                 <div className="flex justify-between items-center"><span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">B2C Invoices ({b2c.length})</span><span className="font-black text-slate-900 tabular-nums">₹{b2cStats.total.toLocaleString()}</span></div>
+                                 <div className="grid grid-cols-2 gap-4"><div className="p-4 bg-slate-50 rounded-2xl"><p className="text-[8px] font-black text-slate-400 uppercase mb-1">Taxable</p><p className="font-black text-xs text-slate-700">₹{b2cStats.taxable.toLocaleString()}</p></div><div className="p-4 bg-slate-50 rounded-2xl"><p className="text-[8px] font-black text-slate-400 uppercase mb-1">Total Tax</p><p className="font-black text-xs text-blue-600">₹{(b2cStats.cgst + b2cStats.sgst + b2cStats.igst).toLocaleString()}</p></div></div>
+                              </div>
+                              <div className="pt-6 border-t-2 border-slate-900 flex justify-between items-end">
+                                 <p className="text-sm font-black uppercase text-slate-900">Total Liability</p>
+                                 <p className="text-3xl font-black text-emerald-600 tabular-nums">₹{(b2bStats.total + b2cStats.total).toLocaleString()}</p>
+                              </div>
+                           </>
+                        );
+                     })()}
+                  </div>
+               </div>
+
+               {/* GSTR-3B Section */}
+               <div className="bg-white rounded-[3rem] border border-slate-200 shadow-sm p-10 space-y-8">
+                  <div className="flex items-center justify-between border-b pb-6">
+                     <div>
+                        <h3 className="text-xl font-black text-slate-900 uppercase tracking-tight">GSTR-3B Summary</h3>
+                        <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mt-1">Self-Declaration Summary</p>
+                     </div>
+                     <div className="p-4 bg-blue-50 text-blue-600 rounded-2xl"><LayoutDashboard size={24}/></div>
+                  </div>
+
+                  <div className="space-y-6">
+                     {(() => {
+                        const filterInvs = (type: 'SALE' | 'PURCHASE') => data.invoices.filter(i => {
+                           const d = new Date(i.date);
+                           return i.type === type && d.getMonth() === gstMonth && d.getFullYear() === gstYear;
+                        });
+
+                        const sales = filterInvs('SALE');
+                        const purchases = filterInvs('PURCHASE');
+
+                        const calcGst = (invs: Invoice[]) => {
+                           let taxable = 0, cgst = 0, sgst = 0, igst = 0;
+                           invs.forEach(inv => {
+                              inv.items.forEach(item => {
+                                 taxable += item.amount;
+                                 cgst += item.cgst || 0;
+                                 sgst += item.sgst || 0;
+                                 igst += item.igst || 0;
+                              });
+                           });
+                           return { taxable, cgst, sgst, igst };
+                        };
+
+                        const outward = calcGst(sales);
+                        const inward = calcGst(purchases);
+
+                        const totalOutwardTax = outward.cgst + outward.sgst + outward.igst;
+                        const totalInwardTax = inward.cgst + inward.sgst + inward.igst;
+                        const netPayable = totalOutwardTax - totalInwardTax;
+
+                        return (
+                           <>
+                              <div className="space-y-4">
+                                 <h4 className="text-[9px] font-black text-slate-400 uppercase tracking-widest border-l-4 border-emerald-500 pl-3">3.1 Outward Taxable Supplies</h4>
+                                 <div className="p-5 bg-emerald-50 rounded-2xl flex justify-between items-center"><p className="text-[10px] font-bold text-emerald-800 uppercase">Total Tax Liability</p><p className="font-black text-lg text-emerald-900 tabular-nums">₹{totalOutwardTax.toLocaleString()}</p></div>
+                              </div>
+                              <div className="space-y-4">
+                                 <h4 className="text-[9px] font-black text-slate-400 uppercase tracking-widest border-l-4 border-blue-500 pl-3">4. Eligible ITC (Purchases)</h4>
+                                 <div className="p-5 bg-blue-50 rounded-2xl flex justify-between items-center"><p className="text-[10px] font-bold text-blue-800 uppercase">Total ITC Available</p><p className="font-black text-lg text-blue-900 tabular-nums">₹{totalInwardTax.toLocaleString()}</p></div>
+                              </div>
+                              <div className="pt-8 border-t-2 border-slate-900 space-y-4">
+                                 <div className="flex justify-between items-center">
+                                    <p className="text-sm font-black uppercase text-slate-900">Net Tax Payable / (ITC C/F)</p>
+                                    <p className={`text-3xl font-black tabular-nums ${netPayable >= 0 ? 'text-rose-600' : 'text-emerald-600'}`}>₹{Math.abs(netPayable).toLocaleString()}</p>
+                                 </div>
+                                 <p className="text-[8px] font-bold text-slate-400 uppercase text-center">{netPayable >= 0 ? 'Tax to be paid in cash' : 'Excess ITC to be carried forward'}</p>
+                              </div>
+                           </>
+                        );
+                     })()}
+                  </div>
+               </div>
             </div>
           </div>
         )}
