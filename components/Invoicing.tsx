@@ -52,6 +52,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [gstEnabled, setGstEnabled] = useState(true);
   const [invoiceDate, setInvoiceDate] = useState(new Date().toISOString().split('T')[0]);
   const [amountPaid, setAmountPaid] = useState<number>(0);
+  const [discount, setDiscount] = useState<number>(0);
+  const [extraCharges, setExtraCharges] = useState<number>(0);
   const [viewingInvoice, setViewingInvoice] = useState<Invoice | null>(null);
   const [detailInvoice, setDetailInvoice] = useState<Invoice | null>(null);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
@@ -91,10 +93,10 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const totals = useMemo(() => {
     const subTotal = items.reduce((acc, curr) => acc + (curr.quantity * curr.rate), 0);
     const totalGst = items.reduce((acc, curr) => acc + (gstEnabled ? (curr.quantity * curr.rate * curr.gstRate / 100) : 0), 0);
-    const grossTotal = subTotal + totalGst;
+    const grossTotal = subTotal + totalGst + Number(extraCharges) - Number(discount);
     const roundOff = Math.round(grossTotal) - grossTotal;
     return { subTotal, totalGst, grandTotal: Math.round(grossTotal), roundOff };
-  }, [items, gstEnabled]);
+  }, [items, gstEnabled, extraCharges, discount]);
 
   const remainingBalance = useMemo(() => totals.grandTotal - amountPaid, [totals.grandTotal, amountPaid]);
 
@@ -120,6 +122,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         items, subTotal: totals.subTotal, totalGst: totals.totalGst, grandTotal: totals.grandTotal,
         amountPaid, type, paymentMode,
         subType, isIgst, roundOff: totals.roundOff,
+        discount, extraCharges,
         bankDetails, terms, extraFields,
         shippingDetails: enableShipping ? { name: shipName, address: shipAddress, gstin: shipGstin } : undefined
     };
@@ -211,6 +214,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       subTotal: totals.subTotal, totalGst: totals.totalGst, grandTotal: totals.grandTotal,
       amountPaid, type, subType, paymentMode,
       isIgst, roundOff: totals.roundOff,
+      discount, extraCharges,
       bankDetails, terms, extraFields,
       shippingDetails: enableShipping ? { name: shipName, address: shipAddress, gstin: shipGstin } : undefined
     };
@@ -261,6 +265,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     setInvoiceDate(inv.date.split('T')[0]);
     setPaymentMode(inv.paymentMode);
     setAmountPaid(inv.amountPaid);
+    setDiscount(inv.discount || 0);
+    setExtraCharges(inv.extraCharges || 0);
     setSubType(inv.subType || 'TAX_INVOICE');
     setIsIgst(inv.isIgst || false);
     if(inv.bankDetails) setBankDetails(inv.bankDetails);
@@ -328,7 +334,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   };
 
   const resetForm = () => {
-    setItems([]); setSelectedPartyId(''); setAmountPaid(0); setViewingInvoice(null); setEditingInvoice(null);
+    setItems([]); setSelectedPartyId(''); setAmountPaid(0); setDiscount(0); setExtraCharges(0); setViewingInvoice(null); setEditingInvoice(null);
     setManualName(''); setManualPhone(''); setManualArea(''); setManualSubArea(''); setManualAddress(''); setManualGstin('');
     setInvoiceNo(`${type === 'SALE' ? 'SL' : 'PR'}-${Date.now().toString().slice(-6)}`);
     setSubType('TAX_INVOICE'); setIsIgst(false);
@@ -582,6 +588,18 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                                     <span>Total Tax</span>
                                     <span className="text-slate-900">₹{viewingInvoice.totalGst.toLocaleString()}</span>
                                 </div>
+                                {viewingInvoice.discount ? (
+                                    <div className="flex justify-between text-xs font-bold text-rose-600">
+                                        <span>Discount (-)</span>
+                                        <span>₹{viewingInvoice.discount.toLocaleString()}</span>
+                                    </div>
+                                ) : null}
+                                {viewingInvoice.extraCharges ? (
+                                    <div className="flex justify-between text-xs font-bold text-blue-600">
+                                        <span>Extra Charges (+)</span>
+                                        <span>₹{viewingInvoice.extraCharges.toLocaleString()}</span>
+                                    </div>
+                                ) : null}
                                 {viewingInvoice.roundOff !== 0 && (
                                     <div className="flex justify-between text-xs font-bold text-slate-500">
                                         <span>Round Off</span>
@@ -829,6 +847,14 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                 <div className="space-y-4 pb-8 border-b border-slate-50">
                   <div className="flex justify-between text-[11px] font-bold text-slate-400 uppercase tracking-widest"><span>Net Value</span><span className="tabular-nums">₹{totals.subTotal.toLocaleString()}</span></div>
                   <div className="flex justify-between text-[11px] font-bold text-emerald-600 uppercase tracking-widest"><span>Total Tax</span><span className="tabular-nums">+ ₹{totals.totalGst.toLocaleString()}</span></div>
+                  <div className="flex items-center justify-between text-[11px] font-bold text-rose-600 uppercase tracking-widest">
+                    <span>Discount (-)</span>
+                    <input type="number" className="w-24 text-right bg-slate-50 rounded-lg px-2 py-1 outline-none border-2 border-transparent focus:border-rose-300 tabular-nums font-black" value={discount || ''} onChange={e => setDiscount(Number(e.target.value))} placeholder="0" />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-bold text-blue-600 uppercase tracking-widest">
+                    <span>Extra Chg (+)</span>
+                    <input type="number" className="w-24 text-right bg-slate-50 rounded-lg px-2 py-1 outline-none border-2 border-transparent focus:border-blue-300 tabular-nums font-black" value={extraCharges || ''} onChange={e => setExtraCharges(Number(e.target.value))} placeholder="0" />
+                  </div>
                   {totals.roundOff !== 0 && <div className="flex justify-between text-[11px] font-bold text-slate-400 uppercase tracking-widest"><span>Round Off</span><span className="tabular-nums">{totals.roundOff > 0 ? '+' : ''}{totals.roundOff.toFixed(2)}</span></div>}
                   <div className="pt-6 flex flex-col gap-2"><span className="text-[10px] font-black text-slate-400 uppercase tracking-[0.3em]">Grand Total</span><span className="text-4xl font-black text-slate-900 tracking-tighter tabular-nums leading-none">₹{totals.grandTotal.toLocaleString()}</span></div>
                 </div>
@@ -929,6 +955,12 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                     <div className="text-right space-y-1">
                        <div className="flex justify-between w-48 text-[10px] font-bold text-slate-500 uppercase tracking-widest"><span>Subtotal</span><span>₹{detailInvoice.subTotal.toLocaleString()}</span></div>
                        <div className="flex justify-between w-48 text-[10px] font-bold text-emerald-600 uppercase tracking-widest"><span>GST</span><span>₹{detailInvoice.totalGst.toLocaleString()}</span></div>
+                       {detailInvoice.discount ? (
+                           <div className="flex justify-between w-48 text-[10px] font-bold text-rose-600 uppercase tracking-widest"><span>Discount</span><span>- ₹{detailInvoice.discount.toLocaleString()}</span></div>
+                       ) : null}
+                       {detailInvoice.extraCharges ? (
+                           <div className="flex justify-between w-48 text-[10px] font-bold text-blue-600 uppercase tracking-widest"><span>Extra Charges</span><span>+ ₹{detailInvoice.extraCharges.toLocaleString()}</span></div>
+                       ) : null}
                        {detailInvoice.roundOff !== 0 && (
                            <div className="flex justify-between w-48 text-[10px] font-bold text-slate-400 uppercase tracking-widest"><span>Round Off</span><span>{detailInvoice.roundOff > 0 ? '+' : ''}{detailInvoice.roundOff?.toFixed(2)}</span></div>
                        )}

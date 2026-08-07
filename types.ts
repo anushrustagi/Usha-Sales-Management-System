@@ -138,6 +138,8 @@ export interface Invoice {
   // Enhanced Fields
   isIgst?: boolean;
   roundOff?: number;
+  discount?: number;
+  extraCharges?: number;
   bankDetails?: {
     bankName: string;
     accNo: string;
