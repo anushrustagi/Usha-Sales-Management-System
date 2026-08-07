@@ -525,7 +525,10 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                                 {viewingInvoice.items.map((item, idx) => (
                                     <tr key={idx} className={idx % 2 === 0 ? 'bg-white' : 'bg-blue-50/50'}>
                                         <td className="py-3 px-2 text-left border-b border-slate-100">{idx + 1}</td>
-                                        <td className="py-3 px-2 text-left border-b border-slate-100 uppercase">{item.productName}</td>
+                                        <td className="py-3 px-2 text-left border-b border-slate-100 uppercase">
+                                            <div className="font-bold">{item.productName}</div>
+                                            {item.remarks && <div className="text-[10px] text-slate-500 font-medium italic mt-0.5 normal-case">{item.remarks}</div>}
+                                         </td>
                                         <td className="py-3 px-2 text-center border-b border-slate-100">{item.hsn}</td>
                                         <td className="py-3 px-2 text-center border-b border-slate-100">{item.quantity}</td>
                                         <td className="py-3 px-2 text-right border-b border-slate-100">₹{item.rate}</td>
@@ -796,7 +799,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                  <h3 className="font-black text-slate-800 uppercase text-xs tracking-[0.25em]">Voucher Items</h3>
                  <div className="flex gap-3">
                     <button onClick={() => setShowQuickProductModal(true)} className="px-5 py-3 text-[9px] font-black text-slate-600 bg-slate-100 rounded-xl flex items-center gap-2 hover:bg-slate-200 transition-all uppercase tracking-widest"><PackagePlus size={16} /> Quick SKU</button>
-                    <button onClick={() => setItems([...items, { productId: '', productName: '', quantity: 1, rate: 0, hsn: '', gstRate: 0, cgst: 0, sgst: 0, igst: 0, amount: 0 }])} className="px-6 py-3 text-[9px] font-black text-white bg-blue-600 rounded-xl flex items-center gap-2 shadow-xl active:scale-95 transition-all uppercase tracking-widest"><Plus size={16} strokeWidth={3} /> Add Line</button>
+                    <button onClick={() => setItems([...items, { productId: '', productName: '', quantity: 1, rate: 0, hsn: '', gstRate: 0, cgst: 0, sgst: 0, igst: 0, amount: 0, remarks: '' }])} className="px-6 py-3 text-[9px] font-black text-white bg-blue-600 rounded-xl flex items-center gap-2 shadow-xl active:scale-95 transition-all uppercase tracking-widest"><Plus size={16} strokeWidth={3} /> Add Line</button>
                  </div>
               </div>
               <div className="overflow-x-auto">
@@ -807,7 +810,10 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                   <tbody className="divide-y divide-slate-50">
                     {items.map((item, index) => (
                       <tr key={index} className="hover:bg-slate-50/50 transition-all group">
-                        <td className="px-10 py-6"><input list="plist" className="w-full bg-transparent outline-none font-bold text-slate-800 text-sm uppercase" placeholder="Start typing product name..." value={item.productName} onChange={e => updateItem(index, 'productName', e.target.value)} /></td>
+                        <td className="px-10 py-4">
+                           <input list="plist" className="w-full bg-transparent outline-none font-bold text-slate-800 text-sm uppercase" placeholder="Start typing product name..." value={item.productName} onChange={e => updateItem(index, 'productName', e.target.value)} />
+                           <input type="text" className="w-full bg-transparent outline-none font-medium text-slate-400 text-[10px] uppercase mt-1" placeholder="Add remarks/specifications..." value={item.remarks || ''} onChange={e => updateItem(index, 'remarks', e.target.value)} />
+                         </td>
                         <td className="px-6 py-6 text-center"><input type="number" className="w-20 text-center bg-slate-50 rounded-xl p-3 outline-none font-bold" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} /></td>
                         <td className="px-6 py-6 text-right"><input type="number" className="w-28 text-right bg-slate-50 rounded-xl p-3 outline-none font-bold" value={item.rate} onChange={e => updateItem(index, 'rate', Number(e.target.value))} /></td>
                         <td className="px-10 py-6 text-right font-black text-slate-900 tabular-nums">₹{item.amount.toLocaleString()}</td>
@@ -941,7 +947,10 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                     <tbody className="divide-y divide-slate-100">
                        {detailInvoice.items.map((item, idx) => (
                           <tr key={idx}>
-                             <td className="py-3 text-xs font-bold text-slate-700 uppercase">{item.productName}</td>
+                             <td className="py-3">
+                                 <div className="text-xs font-bold text-slate-700 uppercase">{item.productName}</div>
+                                 {item.remarks && <div className="text-[9px] text-slate-400 font-medium mt-0.5">{item.remarks}</div>}
+                              </td>
                              <td className="py-3 text-center text-[10px] font-bold text-slate-500">{item.hsn}</td>
                              <td className="py-3 text-center text-xs font-black text-slate-800">{item.quantity}</td>
                              <td className="py-3 text-right text-xs font-bold text-slate-600">₹{item.rate.toLocaleString()}</td>

@@ -114,6 +114,7 @@ export interface InvoiceItem {
   igst: number;
   amount: number;
   serialNumber?: string;
+  remarks?: string;
 }
 
 export interface Invoice {
