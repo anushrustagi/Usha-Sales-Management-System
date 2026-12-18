@@ -17,7 +17,10 @@ import Budgeting from './components/Budgeting';
 import Planner from './components/Planner';
 import Brain from './components/Brain';
 import Forecasting from './components/Forecasting';
+import MarketingAutomation from './components/MarketingAutomation';
 import Login from './components/Login';
+import { toLocalDateKey } from './services/marketingEngine';
+import { fetchServerMarketingLogs, syncMarketingStateToServer, triggerServerDailyScheduler } from './services/marketingClientApi';
 import { Search, Command, X, ArrowRight, User, Package, Calculator } from 'lucide-react';
 
 const App: React.FC = () => {
@@ -82,6 +85,54 @@ const App: React.FC = () => {
     saveData(updated);
   };
 
+  // Daily automated follow-up & seasonal campaign background check
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+
+    const syncAndCheckDaily = async () => {
+      const serverLogsRes = await fetchServerMarketingLogs();
+      if (cancelled) return;
+
+      let mergedLogs = data.marketingLogs;
+      if (serverLogsRes?.marketingLogs?.length) {
+        const existingIds = new Set(data.marketingLogs.map(l => l.id));
+        const fresh = serverLogsRes.marketingLogs.filter(l => !existingIds.has(l.id));
+        if (fresh.length > 0) {
+          mergedLogs = [...data.marketingLogs, ...fresh];
+          updateData({ marketingLogs: mergedLogs });
+        }
+      }
+
+      const todayKey = toLocalDateKey(new Date());
+      if (data.marketingSettings?.autoRunDaily && data.marketingSettings?.lastAutoRunDate !== todayKey) {
+        await syncMarketingStateToServer({ ...data, marketingLogs: mergedLogs });
+        const runRes = await triggerServerDailyScheduler();
+        if (!cancelled && runRes?.ok && runRes.configured) {
+          const existingIds = new Set(mergedLogs.map(l => l.id));
+          const newRunLogs = runRes.newLogs.filter(l => !existingIds.has(l.id));
+          updateData({
+            marketingLogs: [...mergedLogs, ...newRunLogs],
+            seasonalCampaigns: data.seasonalCampaigns.map(c =>
+              runRes.completedCampaignIds.includes(c.id)
+                ? { ...c, status: 'COMPLETED', lastBroadcastAt: new Date().toISOString() }
+                : c
+            ),
+            marketingSettings: {
+              ...data.marketingSettings,
+              lastAutoRunDate: todayKey
+            }
+          });
+        }
+      }
+    };
+
+    syncAndCheckDaily();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
+
   const navigateTo = useCallback((view: ViewType, filter: string | null = null) => {
     setGlobalFilter(filter);
     setActiveView(view);
@@ -131,6 +182,8 @@ const App: React.FC = () => {
         return <Brain data={data} updateData={updateData} />;
       case ViewType.ANALYZER:
         return <Forecasting data={data} />;
+      case ViewType.MARKETING:
+        return <MarketingAutomation data={data} updateData={updateData} />;
       default:
         return <Dashboard data={data} setActiveView={navigateTo} updateData={updateData} />;
     }

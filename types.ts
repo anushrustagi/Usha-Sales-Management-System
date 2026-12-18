@@ -13,7 +13,8 @@ export enum ViewType {
   BUDGETING = 'BUDGETING',
   PLANNER = 'PLANNER',
   BRAIN = 'BRAIN',
-  ANALYZER = 'ANALYZER'
+  ANALYZER = 'ANALYZER',
+  MARKETING = 'MARKETING'
 }
 
 export interface AuthState {
@@ -69,6 +70,8 @@ export interface Customer {
   remarks?: string;
   outstandingBalance: number;
   paymentReminderDate?: string;
+  lastPurchaseDate?: string;
+  lastPurchasedItem?: string;
 }
 
 export interface Supplier {
@@ -256,6 +259,67 @@ export interface AttendanceRecord {
   status: AttendanceStatus;
 }
 
+export type SeasonTag = 'SUMMER' | 'WINTER' | 'MONSOON' | 'FESTIVE_DIWALI' | 'WEDDING' | 'CUSTOM';
+
+export interface FollowUpMilestone {
+  id: string;
+  name: string;
+  unit: 'DAYS' | 'MONTHS';
+  unitValue: number;
+  intervalDays: number;
+  enabled: boolean;
+  template: string;
+  whatsappTemplateName?: string;
+  isDefault?: boolean;
+}
+
+export interface CampaignTargetFilter {
+  purchaseMatchMode: 'ALL' | 'BOUGHT_MATCHING' | 'NOT_BOUGHT_MATCHING';
+  keywordOrCategory?: string;
+  boughtInSeasonOnly?: boolean;
+  minInactiveMonths?: number;
+}
+
+export interface SeasonalCampaign {
+  id: string;
+  title: string;
+  season: SeasonTag;
+  customSeasonLabel?: string;
+  productId?: string;
+  productName: string;
+  seasonalOffer: string;
+  bannerImage?: string;
+  messageTemplate: string;
+  targetFilter: CampaignTargetFilter;
+  scheduledDate?: string;
+  status: 'DRAFT' | 'SCHEDULED' | 'ACTIVE' | 'COMPLETED';
+  createdAt: string;
+  lastBroadcastAt?: string;
+}
+
+export interface MarketingLogEntry {
+  id: string;
+  dedupKey: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  type: 'MILESTONE' | 'SEASONAL_CAMPAIGN';
+  refId: string;
+  refName: string;
+  channel: 'WHATSAPP_CLOUD_API' | 'WA_ME_LINK';
+  status: 'SENT' | 'FAILED';
+  messagePreview: string;
+  sentAt: string;
+  errorMessage?: string;
+}
+
+export interface MarketingAutomationSettings {
+  autoRunDaily: boolean;
+  dailyRunHour: number;
+  defaultCountryCode: string;
+  lastAutoRunDate?: string;
+}
+
 export interface AppData {
   auth: AuthState;
   companyProfile: CompanyProfile;
@@ -274,4 +338,8 @@ export interface AppData {
   dailyNotes: DailyNote[];
   projects: Project[];
   attendance: AttendanceRecord[];
+  followUpMilestones: FollowUpMilestone[];
+  seasonalCampaigns: SeasonalCampaign[];
+  marketingLogs: MarketingLogEntry[];
+  marketingSettings: MarketingAutomationSettings;
 }

@@ -56,6 +56,9 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [extraCharges, setExtraCharges] = useState<number>(0);
   const [viewingInvoice, setViewingInvoice] = useState<Invoice | null>(null);
   const [detailInvoice, setDetailInvoice] = useState<Invoice | null>(null);
+  const [paymentModalInvoice, setPaymentModalInvoice] = useState<Invoice | null>(null);
+  const [quickPayAmount, setQuickPayAmount] = useState<number>(0);
+  const [quickPayMode, setQuickPayMode] = useState<Invoice['paymentMode']>('CASH');
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   
@@ -238,10 +241,26 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     }
 
     updatedInvoices.push(newInvoice);
+
+    if (type === 'SALE' && selectedPartyId) {
+      const pIdx = updatedParties.findIndex(p => p.id === selectedPartyId);
+      if (pIdx > -1) {
+        const customerSales = updatedInvoices
+          .filter(i => i.type === 'SALE' && i.partyId === selectedPartyId)
+          .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        const latestSale = customerSales[0];
+        updatedParties[pIdx] = {
+          ...updatedParties[pIdx],
+          lastPurchaseDate: latestSale?.date,
+          lastPurchasedItem: latestSale?.items?.[0]?.productName
+        };
+      }
+    }
+
     updatedTransactions.push({ 
       id: Math.random().toString(36).substr(2, 9), 
       date: newInvoice.date, 
-      description: `${type} ${subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${invoiceNo} — ${partyName}`, 
+      description: `${type} ${subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${invoiceNo} [${paymentMode}] — ${partyName}`, 
       amount: amountPaid, 
       type: type === 'SALE' ? 'CREDIT' : 'DEBIT', 
       category: type === 'SALE' ? 'Sale' : 'Purchase' 
@@ -325,6 +344,21 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     updatedInvoices = updatedInvoices.filter(i => i.id !== inv.id);
     updatedTransactions = updatedTransactions.filter(t => !t.description.includes(`#${inv.invoiceNo}`));
 
+    if (type === 'SALE' && inv.partyId && inv.partyId !== 'WALKIN') {
+      const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
+      if (pIdx > -1) {
+        const customerSales = updatedInvoices
+          .filter(i => i.type === 'SALE' && i.partyId === inv.partyId)
+          .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        const latestSale = customerSales[0];
+        updatedParties[pIdx] = {
+          ...updatedParties[pIdx],
+          lastPurchaseDate: latestSale?.date,
+          lastPurchasedItem: latestSale?.items?.[0]?.productName
+        };
+      }
+    }
+
     updateData({ 
         invoices: updatedInvoices, 
         transactions: updatedTransactions, 
@@ -333,8 +367,69 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     });
   };
 
+  const openPaymentUpdateModal = (inv: Invoice) => {
+    setPaymentModalInvoice(inv);
+    setQuickPayAmount(inv.amountPaid);
+    setQuickPayMode(inv.paymentMode || 'CASH');
+  };
+
+  const handleUpdateInvoicePayment = (inv: Invoice, newAmountPaid: number, newPaymentMode: Invoice['paymentMode']) => {
+    const updatedInvoice: Invoice = {
+      ...inv,
+      amountPaid: newAmountPaid,
+      paymentMode: newPaymentMode
+    };
+
+    const updatedInvoices = data.invoices.map(i => i.id === inv.id ? updatedInvoice : i);
+    let updatedParties = type === 'SALE' ? [...data.customers] : [...data.suppliers];
+
+    if (inv.partyId && inv.partyId !== 'WALKIN') {
+      const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
+      if (pIdx > -1) {
+        const oldUnpaid = inv.grandTotal - inv.amountPaid;
+        const newUnpaid = inv.grandTotal - newAmountPaid;
+        const delta = newUnpaid - oldUnpaid;
+        updatedParties[pIdx] = {
+          ...updatedParties[pIdx],
+          outstandingBalance: (updatedParties[pIdx].outstandingBalance || 0) + delta
+        };
+      }
+    }
+
+    const txDescription = `${inv.type} ${inv.subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${inv.invoiceNo} [${newPaymentMode}] — ${inv.partyName}`;
+    let updatedTransactions = [...data.transactions];
+    const txIdx = updatedTransactions.findIndex(t => t.description.includes(`#${inv.invoiceNo}`));
+    if (txIdx > -1) {
+      updatedTransactions[txIdx] = {
+        ...updatedTransactions[txIdx],
+        amount: newAmountPaid,
+        description: txDescription
+      };
+    } else {
+      updatedTransactions.push({
+        id: Math.random().toString(36).substr(2, 9),
+        date: inv.date,
+        description: txDescription,
+        amount: newAmountPaid,
+        type: inv.type === 'SALE' ? 'CREDIT' : 'DEBIT',
+        category: inv.type === 'SALE' ? 'Sale' : 'Purchase'
+      });
+    }
+
+    updateData({
+      invoices: updatedInvoices,
+      transactions: updatedTransactions,
+      [type === 'SALE' ? 'customers' : 'suppliers']: updatedParties
+    });
+
+    if (detailInvoice?.id === inv.id) {
+      setDetailInvoice(updatedInvoice);
+    }
+    setPaymentModalInvoice(null);
+  };
+
   const resetForm = () => {
-    setItems([]); setSelectedPartyId(''); setAmountPaid(0); setDiscount(0); setExtraCharges(0); setViewingInvoice(null); setEditingInvoice(null);
+    setItems([]); setSelectedPartyId(''); setAmountPaid(0); setPaymentMode('CASH'); setDiscount(0); setExtraCharges(0); setViewingInvoice(null); setEditingInvoice(null);
     setManualName(''); setManualPhone(''); setManualArea(''); setManualSubArea(''); setManualAddress(''); setManualGstin('');
     setInvoiceNo(`${type === 'SALE' ? 'SL' : 'PR'}-${Date.now().toString().slice(-6)}`);
     setSubType('TAX_INVOICE'); setIsIgst(false);
@@ -618,6 +713,20 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                             <div className="text-[9px] font-bold text-slate-500 text-right italic">
                                 ({numberToWords(viewingInvoice.grandTotal)})
                             </div>
+                            {viewingInvoice.amountPaid > 0 && (
+                                <div className="space-y-1 pt-2 border-t border-slate-200 text-[10px] font-bold">
+                                    <div className="flex justify-between text-emerald-700">
+                                        <span>{viewingInvoice.type === 'SALE' ? 'Received' : 'Paid'} ({viewingInvoice.paymentMode})</span>
+                                        <span>₹{viewingInvoice.amountPaid.toLocaleString()}</span>
+                                    </div>
+                                    {viewingInvoice.grandTotal - viewingInvoice.amountPaid > 0 && (
+                                        <div className="flex justify-between text-rose-600">
+                                            <span>Balance Due</span>
+                                            <span>₹{(viewingInvoice.grandTotal - viewingInvoice.amountPaid).toLocaleString()}</span>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
 
                             <div className="pt-10 text-right">
                                 <p className="font-serif italic text-2xl text-slate-400 mb-1" style={{ fontFamily: 'cursive' }}>Authorized Signatory</p>
@@ -866,7 +975,40 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                 </div>
 
                 <div className="space-y-6">
-                  <div className="space-y-2"><label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.3em]">Settled Amount</label><input type="number" className="w-full border-2 border-slate-100 rounded-2xl p-5 text-2xl font-black bg-slate-50 outline-none focus:border-blue-500" placeholder="0.00" value={amountPaid} onChange={e => setAmountPaid(Number(e.target.value))} /></div>
+                  <div className="space-y-2">
+                    <div className="flex justify-between items-center">
+                      <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.3em]">{type === 'SALE' ? 'Received Amount' : 'Settled Amount'}</label>
+                      {totals.grandTotal > 0 && (
+                        <button type="button" onClick={() => setAmountPaid(totals.grandTotal)} className="text-[9px] font-black text-blue-600 uppercase tracking-widest hover:underline">Full Paid</button>
+                      )}
+                    </div>
+                    <input type="number" className="w-full border-2 border-slate-100 rounded-2xl p-5 text-2xl font-black bg-slate-50 outline-none focus:border-blue-500" placeholder="0.00" value={amountPaid} onChange={e => setAmountPaid(Number(e.target.value))} />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.3em]">Payment Mode</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {([
+                        { id: 'CASH', label: 'Cash', icon: WalletIcon },
+                        { id: 'UPI', label: 'UPI', icon: Smartphone },
+                        { id: 'BANK', label: 'Bank', icon: Landmark },
+                        { id: 'CHEQUE', label: 'Cheque', icon: CreditCard }
+                      ] as const).map(mode => {
+                        const Icon = mode.icon;
+                        const active = paymentMode === mode.id;
+                        return (
+                          <button
+                            key={mode.id}
+                            type="button"
+                            onClick={() => setPaymentMode(mode.id)}
+                            className={`flex items-center justify-center gap-2 py-3 px-3 rounded-xl text-[10px] font-black uppercase tracking-widest border-2 transition-all ${active ? `${themeClasses.bg} text-white border-transparent shadow-lg` : 'bg-slate-50 text-slate-500 border-slate-100 hover:border-slate-300'}`}
+                          >
+                            <Icon size={14} />
+                            <span>{mode.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div className={`p-6 rounded-2xl flex justify-between items-center ${remainingBalance > 0 ? 'bg-rose-50 text-rose-600 border border-rose-100' : 'bg-emerald-50 text-emerald-600 border border-emerald-100'}`}>
                     <div className="flex flex-col"><span className="text-[10px] font-black uppercase opacity-60">Balance Due</span><span className="font-black text-xl tabular-nums">₹{remainingBalance.toLocaleString()}</span></div>
                     {remainingBalance === 0 ? <CheckCircle className="text-emerald-500" size={28} /> : <AlertCircle className="text-rose-500" size={28} />}
@@ -886,7 +1028,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
            <div className="bg-white rounded-[3rem] border border-slate-200 overflow-hidden shadow-sm">
             <table className="w-full text-left">
                <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b">
-                  <tr><th className="px-10 py-6">Date</th><th className="px-6 py-6">Voucher #</th><th className="px-6 py-6">Identity Profile</th><th className="text-right px-10 py-6">Grand Total</th><th className="px-10 py-6 text-center">Action</th></tr>
+                  <tr><th className="px-10 py-6">Date</th><th className="px-6 py-6">Voucher #</th><th className="px-6 py-6">Identity Profile</th><th className="px-6 py-6">Payment</th><th className="text-right px-10 py-6">Grand Total</th><th className="px-10 py-6 text-center">Action</th></tr>
                </thead>
                <tbody className="divide-y divide-slate-50">
                   {data.invoices.filter(i => i.type === type).slice().reverse().map(inv => (
@@ -897,8 +1039,24 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                            <span className="block text-[8px] text-slate-400 uppercase font-bold mt-1">{inv.subType?.replace('_', ' ')}</span>
                        </td>
                        <td className="px-6 py-6 font-bold text-slate-700 uppercase">{inv.partyName}</td>
+                       <td className="px-6 py-6">
+                           <button onClick={() => openPaymentUpdateModal(inv)} className="text-left group/pay hover:bg-slate-100 px-3 py-1.5 rounded-xl transition-all" title="Click to update payment & mode">
+                             <div className="flex items-center gap-2">
+                               <span className={`text-xs font-black tabular-nums ${inv.amountPaid >= inv.grandTotal ? 'text-emerald-600' : inv.amountPaid > 0 ? 'text-amber-600' : 'text-rose-600'}`}>
+                                 ₹{inv.amountPaid.toLocaleString()}
+                               </span>
+                               <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-600 group-hover/pay:bg-white">
+                                 {inv.paymentMode || 'CASH'}
+                               </span>
+                             </div>
+                             {inv.grandTotal - inv.amountPaid > 0 && (
+                               <span className="block text-[9px] font-bold text-rose-500 mt-0.5">Due: ₹{(inv.grandTotal - inv.amountPaid).toLocaleString()}</span>
+                             )}
+                           </button>
+                       </td>
                        <td className="px-10 py-6 text-right font-black text-blue-600 tabular-nums">₹{inv.grandTotal.toLocaleString()}</td>
                        <td className="px-10 py-6 text-center flex justify-center gap-2">
+                          <button onClick={() => openPaymentUpdateModal(inv)} className="p-3 bg-white text-slate-300 hover:text-emerald-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="Update Payment & Mode"><IndianRupee size={16}/></button>
                           <button onClick={() => setDetailInvoice(inv)} className="p-3 bg-white text-slate-300 hover:text-blue-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="View Details"><Eye size={16}/></button>
                           <button onClick={() => handleEditInvoice(inv)} className="p-3 bg-white text-slate-300 hover:text-amber-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="Edit Voucher"><Edit2 size={16}/></button>
                           <button onClick={() => handlePrint(inv)} className="p-3 bg-white text-slate-300 hover:text-slate-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="Print"><Printer size={16}/></button>
@@ -932,6 +1090,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                     <div><p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Date</p><p className="text-sm font-bold text-slate-600">{new Date(detailInvoice.date).toLocaleDateString()}</p></div>
                     <div><p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Type</p><p className="text-sm font-bold text-slate-600 uppercase">{detailInvoice.subType?.replace('_', ' ')}</p></div>
                     <div><p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Status</p><p className={`text-sm font-bold uppercase ${detailInvoice.grandTotal === detailInvoice.amountPaid ? 'text-emerald-600' : 'text-rose-600'}`}>{detailInvoice.grandTotal === detailInvoice.amountPaid ? 'Fully Paid' : 'Partial/Due'}</p></div>
+                    <div><p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">{detailInvoice.type === 'SALE' ? 'Received Amount' : 'Paid Amount'}</p><p className="text-sm font-black text-emerald-600 tabular-nums">₹{detailInvoice.amountPaid.toLocaleString()}</p></div>
+                    <div><p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Payment Mode</p><p className="text-sm font-black text-slate-800 uppercase">{detailInvoice.paymentMode || 'CASH'}</p></div>
                     {detailInvoice.shippingDetails && (
                         <div className="col-span-2 pt-2 border-t border-slate-200">
                             <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Shipped To</p>
@@ -978,7 +1138,69 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                  </div>
               </div>
               <div className="p-6 bg-slate-50 border-t flex justify-end gap-3">
+                 <button onClick={() => openPaymentUpdateModal(detailInvoice)} className="px-6 py-3 bg-emerald-600 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-emerald-700 transition-all flex items-center gap-2"><IndianRupee size={14}/> Update Payment / Mode</button>
                  <button onClick={() => { setDetailInvoice(null); handleEditInvoice(detailInvoice); }} className="px-6 py-3 bg-slate-900 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-slate-800 transition-all flex items-center gap-2"><Edit2 size={14}/> Modify Voucher</button>
+              </div>
+           </div>
+        </div>
+      )}
+
+      {/* QUICK PAYMENT & MODE UPDATE MODAL */}
+      {paymentModalInvoice && (
+        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl z-[550] flex items-center justify-center p-4 no-print">
+           <div className="bg-white rounded-[3.5rem] w-full max-w-md shadow-2xl overflow-hidden animate-in zoom-in border border-white/20">
+              <div className="p-8 border-b bg-slate-50/50 flex items-center justify-between">
+                 <div className="flex items-center gap-4">
+                   <div className="p-4 rounded-2xl shadow-xl bg-emerald-600 text-white"><IndianRupee size={24}/></div>
+                   <div>
+                     <h3 className="font-black text-slate-800 uppercase tracking-tighter text-xl">Update Payment</h3>
+                     <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">#{paymentModalInvoice.invoiceNo} • {paymentModalInvoice.partyName}</p>
+                   </div>
+                 </div>
+                 <button onClick={() => setPaymentModalInvoice(null)} className="p-3 text-slate-400 hover:bg-white rounded-full transition-all"><X size={24}/></button>
+              </div>
+              <div className="p-8 space-y-6">
+                 <div className="flex justify-between items-center p-4 rounded-2xl bg-slate-50 border border-slate-100">
+                   <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Invoice Total</span>
+                   <span className="text-lg font-black text-slate-900 tabular-nums">₹{paymentModalInvoice.grandTotal.toLocaleString()}</span>
+                 </div>
+                 <div className="space-y-2">
+                   <div className="flex justify-between items-center">
+                     <label className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">{paymentModalInvoice.type === 'SALE' ? 'Received Amount (₹)' : 'Paid Amount (₹)'}</label>
+                     <button type="button" onClick={() => setQuickPayAmount(paymentModalInvoice.grandTotal)} className="text-[9px] font-black text-blue-600 uppercase tracking-widest hover:underline">Mark Full Paid</button>
+                   </div>
+                   <input type="number" className="w-full border-2 border-slate-100 rounded-2xl p-4 text-2xl font-black bg-slate-50 outline-none focus:border-emerald-500 tabular-nums" value={quickPayAmount} onChange={e => setQuickPayAmount(Number(e.target.value))} />
+                 </div>
+                 <div className="space-y-2">
+                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Mode of Payment</label>
+                   <div className="grid grid-cols-2 gap-2">
+                     {([
+                       { id: 'CASH', label: 'Cash', icon: WalletIcon },
+                       { id: 'UPI', label: 'UPI', icon: Smartphone },
+                       { id: 'BANK', label: 'Bank', icon: Landmark },
+                       { id: 'CHEQUE', label: 'Cheque', icon: CreditCard }
+                     ] as const).map(mode => {
+                       const Icon = mode.icon;
+                       const active = quickPayMode === mode.id;
+                       return (
+                         <button
+                           key={mode.id}
+                           type="button"
+                           onClick={() => setQuickPayMode(mode.id)}
+                           className={`flex items-center justify-center gap-2 py-3 px-4 rounded-xl text-[10px] font-black uppercase tracking-widest border-2 transition-all ${active ? 'bg-emerald-600 text-white border-transparent shadow-lg' : 'bg-slate-50 text-slate-500 border-slate-100 hover:border-slate-300'}`}
+                         >
+                           <Icon size={14} />
+                           <span>{mode.label}</span>
+                         </button>
+                       );
+                     })}
+                   </div>
+                 </div>
+                 <div className={`p-4 rounded-2xl flex justify-between items-center ${(paymentModalInvoice.grandTotal - quickPayAmount) > 0 ? 'bg-rose-50 text-rose-600 border border-rose-100' : 'bg-emerald-50 text-emerald-600 border border-emerald-100'}`}>
+                   <span className="text-[10px] font-black uppercase tracking-widest">Remaining Due</span>
+                   <span className="font-black text-base tabular-nums">₹{(paymentModalInvoice.grandTotal - quickPayAmount).toLocaleString()}</span>
+                 </div>
+                 <button onClick={() => handleUpdateInvoicePayment(paymentModalInvoice, quickPayAmount, quickPayMode)} className="w-full py-5 bg-slate-900 text-white font-black rounded-2xl shadow-xl uppercase tracking-[0.2em] text-[11px] active:scale-95 transition-all">Save Payment Update</button>
               </div>
            </div>
         </div>

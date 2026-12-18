@@ -20,7 +20,8 @@ import {
   PiggyBank,
   CalendarDays,
   Bot,
-  LineChart
+  LineChart,
+  Megaphone
 } from 'lucide-react';
 import { ViewType, AppData } from '../types';
 
@@ -44,6 +45,7 @@ const Sidebar: React.FC<SidebarProps> = ({ activeView, setActiveView, isOpen, se
     { id: ViewType.PURCHASES, label: 'Purchases', icon: Store },
     { id: ViewType.INVENTORY, label: 'Inventory', icon: Package },
     { id: ViewType.CRM, label: 'CRM & Inquiries', icon: Users },
+    { id: ViewType.MARKETING, label: 'Follow-Ups & Ads', icon: Megaphone },
     { id: ViewType.BUDGETING, label: 'Budgeting', icon: PiggyBank },
     { id: ViewType.WALKIN_REPORTS, label: 'Visitor Analytics', icon: Footprints },
     { id: ViewType.EXPENSES, label: 'Expenses', icon: Wallet },

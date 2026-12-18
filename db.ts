@@ -1,5 +1,5 @@
 
-import { AppData, CompanyProfile, AuthState } from './types';
+import { AppData, CompanyProfile, AuthState, FollowUpMilestone, MarketingAutomationSettings, Invoice } from './types';
 
 const STORAGE_KEY = 'usha_sales_corp_data';
 
@@ -37,6 +37,55 @@ const defaultCategories = [
   "Others"
 ];
 
+export const defaultMilestones: FollowUpMilestone[] = [
+  {
+    id: 'ms_15d',
+    name: '15-Day Usage Check-In',
+    unit: 'DAYS',
+    unitValue: 15,
+    intervalDays: 15,
+    enabled: true,
+    isDefault: true,
+    template: 'Hi {{CustomerName}}, hope you are enjoying your {{LastPurchasedItem}} from {{CompanyName}}! Need any usage tips or setup assistance? Reply here and we will be happy to help.'
+  },
+  {
+    id: 'ms_30d',
+    name: '30-Day Warranty & Accessories',
+    unit: 'DAYS',
+    unitValue: 30,
+    intervalDays: 30,
+    enabled: true,
+    isDefault: true,
+    template: 'Hello {{CustomerName}}, it has been 30 days since you purchased {{LastPurchasedItem}}. Register your warranty and ask us about compatible accessories or spares with exclusive customer pricing!'
+  },
+  {
+    id: 'ms_3m',
+    name: '3-Month Service & Referral',
+    unit: 'MONTHS',
+    unitValue: 3,
+    intervalDays: 90,
+    enabled: true,
+    isDefault: true,
+    template: 'Hi {{CustomerName}}, your {{LastPurchasedItem}} is 3 months old! Time for a quick performance/maintenance check. Refer a friend to {{CompanyName}} and unlock special loyalty rewards.'
+  },
+  {
+    id: 'ms_6m',
+    name: '6-Month Repeat Purchase Nudge',
+    unit: 'MONTHS',
+    unitValue: 6,
+    intervalDays: 180,
+    enabled: true,
+    isDefault: true,
+    template: 'Namaste {{CustomerName}}, it has been {{MonthsSincePurchase}} months since your last order ({{LastPurchasedItem}}) with {{CompanyName}}. Check out our latest arrivals and returning customer offers!'
+  }
+];
+
+export const defaultMarketingSettings: MarketingAutomationSettings = {
+  autoRunDaily: false,
+  dailyRunHour: 9,
+  defaultCountryCode: '91'
+};
+
 const initialData: AppData = {
   auth: defaultAuth,
   companyProfile: defaultProfile,
@@ -54,7 +103,11 @@ const initialData: AppData = {
   plannedTasks: [],
   dailyNotes: [],
   projects: [],
-  attendance: []
+  attendance: [],
+  followUpMilestones: defaultMilestones,
+  seasonalCampaigns: [],
+  marketingLogs: [],
+  marketingSettings: defaultMarketingSettings
 };
 
 export const loadData = (): AppData => {
@@ -76,18 +129,47 @@ const sanitizeData = (parsed: any): AppData => {
     if (!parsed.walkInRecords) parsed.walkInRecords = [];
     if (!parsed.others) parsed.others = [];
     if (!parsed.products) parsed.products = [];
+    if (!parsed.customers) parsed.customers = [];
+    if (!parsed.invoices) parsed.invoices = [];
     if (!parsed.opportunities) parsed.opportunities = [];
     if (!parsed.budgetGoals) parsed.budgetGoals = [];
     if (!parsed.plannedTasks) parsed.plannedTasks = [];
     if (!parsed.dailyNotes) parsed.dailyNotes = [];
     if (!parsed.projects) parsed.projects = [];
     if (!parsed.attendance) parsed.attendance = [];
+    if (!parsed.followUpMilestones || parsed.followUpMilestones.length === 0) parsed.followUpMilestones = defaultMilestones;
+    if (!parsed.seasonalCampaigns) parsed.seasonalCampaigns = [];
+    if (!parsed.marketingLogs) parsed.marketingLogs = [];
+    if (!parsed.marketingSettings) parsed.marketingSettings = defaultMarketingSettings;
     
     // Ensure products have a lastRestockedDate for ageing analysis
     parsed.products = parsed.products.map((p: any) => ({
       ...p,
       lastRestockedDate: p.lastRestockedDate || new Date().toISOString()
     }));
+
+    // Hydrate customer lastPurchaseDate & lastPurchasedItem from sales invoices
+    const salesByCustomer = new Map<string, Invoice>();
+    parsed.invoices
+      .filter((inv: Invoice) => inv.type === 'SALE' && inv.partyId && inv.partyId !== 'WALKIN')
+      .forEach((inv: Invoice) => {
+        const existing = salesByCustomer.get(inv.partyId);
+        if (!existing || new Date(inv.date).getTime() >= new Date(existing.date).getTime()) {
+          salesByCustomer.set(inv.partyId, inv);
+        }
+      });
+
+    parsed.customers = parsed.customers.map((c: any) => {
+      const latestSale = salesByCustomer.get(c.id);
+      if (!latestSale) return c;
+      const latestItem = latestSale.items?.[0]?.productName || c.lastPurchasedItem;
+      const shouldUpdate = !c.lastPurchaseDate || new Date(latestSale.date).getTime() > new Date(c.lastPurchaseDate).getTime();
+      return {
+        ...c,
+        lastPurchaseDate: shouldUpdate ? latestSale.date : c.lastPurchaseDate,
+        lastPurchasedItem: shouldUpdate ? latestItem : (c.lastPurchasedItem || latestItem)
+      };
+    });
 
     if (!parsed.productCategories || parsed.productCategories.length === 0) {
       parsed.productCategories = defaultCategories;

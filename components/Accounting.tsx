@@ -128,7 +128,7 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
     if (detailView === 'COLLECTED') {
       const entries: UnifiedLedgerEntry[] = [];
       data.invoices.filter(i => i.type === 'SALE' && i.amountPaid > 0).forEach(i => {
-        entries.push({ id: i.id, date: i.date, description: `Receipt: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'CREDIT', category: 'Sale' });
+        entries.push({ id: i.id, date: i.date, description: `Receipt [${i.paymentMode || 'CASH'}]: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'CREDIT', category: 'Sale' });
       });
       data.transactions.filter(t => t.type === 'CREDIT' && t.category === 'Payment').forEach(t => {
         entries.push({ id: t.id, date: t.date, description: t.description, ref: 'TX', amount: t.amount, type: 'CREDIT', category: 'Payment' });
@@ -139,7 +139,7 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
     if (detailView === 'GIVEN') {
       const entries: UnifiedLedgerEntry[] = [];
       data.invoices.filter(i => i.type === 'PURCHASE' && i.amountPaid > 0).forEach(i => {
-        entries.push({ id: i.id, date: i.date, description: `Settlement: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'DEBIT', category: 'Purchase' });
+        entries.push({ id: i.id, date: i.date, description: `Settlement [${i.paymentMode || 'CASH'}]: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'DEBIT', category: 'Purchase' });
       });
       data.transactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').forEach(t => {
         entries.push({ id: t.id, date: t.date, description: t.description, ref: 'TX', amount: t.amount, type: 'DEBIT', category: t.category });
