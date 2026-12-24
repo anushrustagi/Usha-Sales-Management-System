@@ -139,6 +139,7 @@ export interface Invoice {
   type: 'SALE' | 'PURCHASE';
   subType?: 'TAX_INVOICE' | 'DELIVERY_CHALLAN' | 'PROFORMA_INVOICE';
   paymentMode: 'CASH' | 'BANK' | 'UPI' | 'CHEQUE';
+  paymentRef?: string; // Transaction ID / UTR / Cheque No for received or paid payment
   // Enhanced Fields
   isIgst?: boolean;
   roundOff?: number;
@@ -303,7 +304,7 @@ export interface MarketingLogEntry {
   customerId: string;
   customerName: string;
   customerPhone: string;
-  type: 'MILESTONE' | 'SEASONAL_CAMPAIGN';
+  type: 'MILESTONE' | 'SEASONAL_CAMPAIGN' | 'DIRECT_WHATSAPP';
   refId: string;
   refName: string;
   channel: 'WHATSAPP_CLOUD_API' | 'WA_ME_LINK';

@@ -121,14 +121,20 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
   };
 
   const detailRecords = useMemo(() => {
-    if (detailView === 'REVENUE') return data.invoices.filter(i => i.type === 'SALE').slice().reverse();
-    if (detailView === 'PURCHASES') return data.invoices.filter(i => i.type === 'PURCHASE').slice().reverse();
-    if (detailView === 'EXPENSES') return data.transactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').slice().reverse();
+    const byDateDesc = (a: { date: string; invoiceNo?: string }, b: { date: string; invoiceNo?: string }) => {
+      const diff = (new Date(b.date).getTime() || 0) - (new Date(a.date).getTime() || 0);
+      if (diff !== 0) return diff;
+      if (a.invoiceNo && b.invoiceNo) return b.invoiceNo.localeCompare(a.invoiceNo, undefined, { numeric: true });
+      return 0;
+    };
+    if (detailView === 'REVENUE') return data.invoices.filter(i => i.type === 'SALE').slice().sort(byDateDesc);
+    if (detailView === 'PURCHASES') return data.invoices.filter(i => i.type === 'PURCHASE').slice().sort(byDateDesc);
+    if (detailView === 'EXPENSES') return data.transactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').slice().sort(byDateDesc);
     
     if (detailView === 'COLLECTED') {
       const entries: UnifiedLedgerEntry[] = [];
       data.invoices.filter(i => i.type === 'SALE' && i.amountPaid > 0).forEach(i => {
-        entries.push({ id: i.id, date: i.date, description: `Receipt [${i.paymentMode || 'CASH'}]: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'CREDIT', category: 'Sale' });
+        entries.push({ id: i.id, date: i.date, description: `Receipt [${i.paymentMode || 'CASH'}${i.paymentRef ? ` • Ref: ${i.paymentRef}` : ''}]: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'CREDIT', category: 'Sale' });
       });
       data.transactions.filter(t => t.type === 'CREDIT' && t.category === 'Payment').forEach(t => {
         entries.push({ id: t.id, date: t.date, description: t.description, ref: 'TX', amount: t.amount, type: 'CREDIT', category: 'Payment' });
@@ -139,7 +145,7 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
     if (detailView === 'GIVEN') {
       const entries: UnifiedLedgerEntry[] = [];
       data.invoices.filter(i => i.type === 'PURCHASE' && i.amountPaid > 0).forEach(i => {
-        entries.push({ id: i.id, date: i.date, description: `Settlement [${i.paymentMode || 'CASH'}]: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'DEBIT', category: 'Purchase' });
+        entries.push({ id: i.id, date: i.date, description: `Settlement [${i.paymentMode || 'CASH'}${i.paymentRef ? ` • Ref: ${i.paymentRef}` : ''}]: ${i.partyName}`, ref: i.invoiceNo, amount: i.amountPaid, type: 'DEBIT', category: 'Purchase' });
       });
       data.transactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').forEach(t => {
         entries.push({ id: t.id, date: t.date, description: t.description, ref: 'TX', amount: t.amount, type: 'DEBIT', category: t.category });
