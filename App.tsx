@@ -260,6 +260,7 @@ const App: React.FC = () => {
     </div>
   );
 };
+<div className="flex items-center gap-4">
 const CommandBtn = ({ icon, label, onClick }: { icon: React.ReactNode, label: string, onClick: () => void }) => (
   <button onClick={onClick} className="flex items-center gap-3 p-4 hover:bg-slate-50 rounded-2xl border border-slate-100 transition-all text-left group">
      <div className="p-2 bg-slate-100 rounded-xl text-slate-500 group-hover:bg-blue-600 group-hover:text-white transition-all">{icon}</div>
