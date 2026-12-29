@@ -8,8 +8,9 @@ import {
   Smartphone, Wallet as WalletIcon, ShieldCheck, UserCheck, CheckCircle2,
   CalendarCheck, UserCircle2, UserCheck2, UserMinus2, Fingerprint, CalendarDays,
   Activity, FileText, ChevronLeft, Download, Send, Zap, Calculator, Info,
-  Edit2, Trash2, RotateCcw, BriefcaseBusiness
+  Edit2, Trash2, RotateCcw, BriefcaseBusiness, MessageCircle
 } from 'lucide-react';
+import { buildWaMeUrl, formatWhatsAppPhone } from '../services/marketingEngine';
 
 interface PaymentsProps {
   data: AppData;
@@ -25,6 +26,9 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
   const [payRemarks, setPayRemarks] = useState('');
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split('T')[0]);
   const [paymentMode, setPaymentMode] = useState<'CASH' | 'BANK' | 'UPI' | 'CHEQUE'>('CASH');
+  const [paymentRef, setPaymentRef] = useState('');
+  const [txSearch, setTxSearch] = useState('');
+  const [toastMsg, setToastMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
   const [isSalaryDisbursal, setIsSalaryDisbursal] = useState(false);
   const [expenseCategory, setExpenseCategory] = useState('Payment');
   const [editingTxId, setEditingTxId] = useState<string | null>(null);
@@ -73,16 +77,64 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     return null;
   };
 
+  const showToast = (text: string, tone: 'success' | 'error' = 'success') => {
+    setToastMsg({ text, tone });
+    setTimeout(() => setToastMsg(prev => (prev?.text === text ? null : prev)), 3500);
+  };
+
+  const resolveTxParty = (tx: Transaction) => {
+    if (tx.partyId) {
+      const c = data.customers.find(x => x.id === tx.partyId);
+      if (c) return { party: c, category: 'CUSTOMER' as const };
+      const s = data.suppliers.find(x => x.id === tx.partyId);
+      if (s) return { party: s, category: 'SUPPLIER' as const };
+      const o = data.others.find(x => x.id === tx.partyId);
+      if (o) return { party: o, category: 'OTHER' as const };
+    }
+    const c = data.customers.find(x => tx.description.includes(x.name));
+    if (c) return { party: c, category: 'CUSTOMER' as const };
+    const s = data.suppliers.find(x => tx.description.includes(x.name));
+    if (s) return { party: s, category: 'SUPPLIER' as const };
+    const o = data.others.find(x => tx.description.includes(x.name));
+    if (o) return { party: o, category: 'OTHER' as const };
+    return null;
+  };
+
+  const getTxWhatsAppUrl = (tx: Transaction): string | null => {
+    const resolved = resolveTxParty(tx);
+    const rawPhone = resolved?.party?.phone || '';
+    const formatted = formatWhatsAppPhone(rawPhone);
+    if (!formatted) return null;
+
+    const partyName = resolved?.party?.name || tx.partyName || 'Valued Partner';
+    const company = data.companyProfile.name || 'USHA Sales Corp';
+    const dateStr = new Date(tx.date).toLocaleDateString('en-IN');
+    const mode = tx.paymentMode || (tx.description.match(/\[(CASH|UPI|BANK|CHEQUE)\]/)?.[1]) || 'CASH';
+    const refVal = tx.paymentRef || (tx.description.match(/Txn(?:\s*Ref)?:\s*([A-Z0-9\-/]+)/i)?.[1]) || '';
+    const refLine = refVal ? `\n• Txn ID / Ref #: ${refVal}` : '';
+    const bal = resolved?.party ? Math.max(0, Number(resolved.party.outstandingBalance) || 0) : null;
+    const balLine = bal !== null ? `\n• Updated Balance: ₹${bal.toLocaleString('en-IN')}` : '';
+
+    const message = tx.type === 'CREDIT'
+      ? `Namaste ${partyName},\n\nPayment received with thanks at *${company}*!\n\n*Receipt Summary*\n• Date: ${dateStr}\n• Amount Received: ₹${tx.amount.toLocaleString('en-IN')}\n• Mode: ${mode}${refLine}${balLine}\n\nThank you for your business!`
+      : `Namaste ${partyName},\n\nPayment has been processed from *${company}*.\n\n*Payment Confirmation*\n• Date: ${dateStr}\n• Amount Paid: ₹${tx.amount.toLocaleString('en-IN')}\n• Mode: ${mode}${refLine}${balLine}\n\nRegards, ${company}`;
+
+    return buildWaMeUrl(formatted, message);
+  };
+
   // Ledger Logic
   const handlePostPayment = () => {
     if (!payPartyId || !payAmount || Number(payAmount) <= 0) {
-      alert("Validation Error: Choose a valid account and enter positive currency volume.");
+      showToast('Choose an account and enter a valid positive amount.', 'error');
       return;
     }
-    
+
     const amountNum = Number(payAmount);
     const party = selectedParty;
     if (!party) return;
+
+    const normalizedRef = paymentRef.trim().toUpperCase();
+    const cleanRemarks = payRemarks.trim();
 
     let updatedCustomers = [...data.customers];
     let updatedSuppliers = [...data.suppliers];
@@ -93,19 +145,18 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     if (editingTxId) {
       const oldTx = data.transactions.find(t => t.id === editingTxId);
       if (oldTx) {
-        // Attempt to find original party from description to revert balance
-        const oldParty = [...updatedCustomers, ...updatedSuppliers, ...updatedOthers].find(p => oldTx.description.includes(p.name));
-        if (oldParty) {
-           if (partyCategory === 'CUSTOMER') {
-             const idx = updatedCustomers.findIndex(c => c.id === oldParty.id);
-             if(idx > -1) updatedCustomers[idx].outstandingBalance += oldTx.amount; // Re-add debt (since credit reduced it)
-           } else if (partyCategory === 'SUPPLIER') {
-             const idx = updatedSuppliers.findIndex(s => s.id === oldParty.id);
-             if(idx > -1) updatedSuppliers[idx].outstandingBalance += oldTx.amount;
-           } else {
-             const idx = updatedOthers.findIndex(o => o.id === oldParty.id);
-             if(idx > -1) updatedOthers[idx].outstandingBalance -= (oldTx.type === 'DEBIT' ? oldTx.amount : -oldTx.amount); // Reverse logic
-           }
+        const resolved = resolveTxParty(oldTx);
+        if (resolved) {
+          if (resolved.category === 'CUSTOMER') {
+            const idx = updatedCustomers.findIndex(c => c.id === resolved.party.id);
+            if (idx > -1) updatedCustomers[idx] = { ...updatedCustomers[idx], outstandingBalance: updatedCustomers[idx].outstandingBalance + (oldTx.type === 'CREDIT' ? oldTx.amount : -oldTx.amount) };
+          } else if (resolved.category === 'SUPPLIER') {
+            const idx = updatedSuppliers.findIndex(s => s.id === resolved.party.id);
+            if (idx > -1) updatedSuppliers[idx] = { ...updatedSuppliers[idx], outstandingBalance: updatedSuppliers[idx].outstandingBalance + (oldTx.type === 'DEBIT' ? oldTx.amount : -oldTx.amount) };
+          } else {
+            const idx = updatedOthers.findIndex(o => o.id === resolved.party.id);
+            if (idx > -1) updatedOthers[idx] = { ...updatedOthers[idx], outstandingBalance: updatedOthers[idx].outstandingBalance + (oldTx.type === 'DEBIT' ? oldTx.amount : -oldTx.amount) };
+          }
         }
       }
     }
@@ -113,25 +164,24 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     // Apply new transaction impact
     if (partyCategory === 'CUSTOMER') {
       const idx = updatedCustomers.findIndex(p => p.id === payPartyId);
-      updatedCustomers[idx] = { ...updatedCustomers[idx], outstandingBalance: updatedCustomers[idx].outstandingBalance - amountNum };
+      if (idx > -1) updatedCustomers[idx] = { ...updatedCustomers[idx], outstandingBalance: updatedCustomers[idx].outstandingBalance + (payType === 'COLLECT' ? -amountNum : amountNum) };
     } else if (partyCategory === 'SUPPLIER') {
       const idx = updatedSuppliers.findIndex(s => s.id === payPartyId);
-      updatedSuppliers[idx] = { ...updatedSuppliers[idx], outstandingBalance: updatedSuppliers[idx].outstandingBalance - amountNum };
+      if (idx > -1) updatedSuppliers[idx] = { ...updatedSuppliers[idx], outstandingBalance: updatedSuppliers[idx].outstandingBalance + (payType === 'PAY' ? -amountNum : amountNum) };
     } else {
       const idx = updatedOthers.findIndex(o => o.id === payPartyId);
-      // For staff/others: Paying them (DEBIT) reduces what we owe them (Liability goes down)
-      // Collecting (CREDIT) increases what we owe (Advance)
-      // Balance convention for Staff: Positive = Payable by Company
-      updatedOthers[idx] = { ...updatedOthers[idx], outstandingBalance: updatedOthers[idx].outstandingBalance - (payType === 'PAY' ? amountNum : -amountNum) };
+      if (idx > -1) updatedOthers[idx] = { ...updatedOthers[idx], outstandingBalance: updatedOthers[idx].outstandingBalance - (payType === 'PAY' ? amountNum : -amountNum) };
     }
 
     let finalCategory = 'Payment';
     if (payType === 'PAY') finalCategory = isSalaryDisbursal ? 'Salary' : expenseCategory;
-    else finalCategory = 'Sale'; 
+    else finalCategory = 'Sale';
 
-    const txDescription = isSalaryDisbursal 
-      ? `Payroll Settlement: ${party.name} [${paymentMode}]. Ref: ${payRemarks || 'Monthly Cycle'}`
-      : `Ledger ${payType === 'COLLECT' ? 'Recovery' : 'Remittance'} [${paymentMode}] — ${party.name}. ${payRemarks ? `Note: ${payRemarks}` : ''}`;
+    const refSegment = normalizedRef ? ` Txn Ref: ${normalizedRef}.` : '';
+    const noteSegment = cleanRemarks ? ` Note: ${cleanRemarks}` : '';
+    const txDescription = isSalaryDisbursal
+      ? `Payroll Settlement: ${party.name} [${paymentMode}].${refSegment}${noteSegment || ' Monthly Cycle'}`
+      : `Ledger ${payType === 'COLLECT' ? 'Recovery' : 'Remittance'} [${paymentMode}] — ${party.name}.${refSegment}${noteSegment}`;
 
     const newTx: Transaction = {
       id: editingTxId || Math.random().toString(36).substr(2, 9),
@@ -139,38 +189,40 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
       description: txDescription,
       amount: amountNum,
       type: payType === 'COLLECT' ? 'CREDIT' : 'DEBIT',
-      category: finalCategory
+      category: finalCategory,
+      paymentMode,
+      paymentRef: normalizedRef || undefined,
+      partyId: party.id,
+      partyName: party.name
     };
 
     if (editingTxId) {
       const tIdx = updatedTransactions.findIndex(t => t.id === editingTxId);
-      updatedTransactions[tIdx] = newTx;
+      if (tIdx > -1) updatedTransactions[tIdx] = newTx;
     } else updatedTransactions.push(newTx);
 
     updateData({ transactions: updatedTransactions, customers: updatedCustomers, suppliers: updatedSuppliers, others: updatedOthers });
     resetForm();
-    alert(editingTxId ? "Ledger record updated." : "Transaction synchronized.");
+    showToast(editingTxId ? 'Ledger entry updated.' : 'Payment posted & balance synced.');
   };
 
   const handleEditTransaction = (tx: Transaction) => {
-    // Basic heuristics to pre-fill form
-    const allParties = [...data.customers, ...data.suppliers, ...data.others];
-    const party = allParties.find(p => tx.description.includes(p.name));
-    
-    if (party) {
-      if (data.customers.some(c => c.id === party.id)) setPartyCategory('CUSTOMER');
-      else if (data.suppliers.some(s => s.id === party.id)) setPartyCategory('SUPPLIER');
-      else setPartyCategory('OTHER');
-      
-      setPayPartyId(party.id);
+    const resolved = resolveTxParty(tx);
+    if (resolved) {
+      setPartyCategory(resolved.category);
+      setPayPartyId(resolved.party.id);
     }
-    
+
+    const modeMatch = tx.paymentMode || (tx.description.match(/\[(CASH|UPI|BANK|CHEQUE)\]/)?.[1] as 'CASH' | 'BANK' | 'UPI' | 'CHEQUE' | undefined);
+    if (modeMatch) setPaymentMode(modeMatch);
+    setPaymentRef(tx.paymentRef || tx.description.match(/Txn(?:\s*Ref)?:\s*([A-Z0-9\-/]+)/i)?.[1] || '');
     setPayAmount(tx.amount.toString());
     setPayType(tx.type === 'CREDIT' ? 'COLLECT' : 'PAY');
-    setPayRemarks(tx.description);
+    const noteMatch = tx.description.match(/Note:\s*(.+)$/);
+    setPayRemarks(noteMatch ? noteMatch[1].trim() : '');
     setPaymentDate(tx.date.split('T')[0]);
+    setIsSalaryDisbursal(tx.category === 'Salary');
     setEditingTxId(tx.id);
-    // Scroll to top
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -228,7 +280,17 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     }
   };
 
-  const resetForm = () => { setPayAmount(''); setPayRemarks(''); setPayPartyId(''); setIsSalaryDisbursal(false); setExpenseCategory('Payment'); setPaymentMode('CASH'); setEditingTxId(null); setPaymentDate(new Date().toISOString().split('T')[0]); };
+  const resetForm = () => {
+    setPayAmount('');
+    setPayRemarks('');
+    setPayPartyId('');
+    setIsSalaryDisbursal(false);
+    setExpenseCategory('Payment');
+    setPaymentMode('CASH');
+    setPaymentRef('');
+    setEditingTxId(null);
+    setPaymentDate(new Date().toISOString().split('T')[0]);
+  };
 
   const calculateMonthlyPayable = (employee: OtherParty, year: number, month: number) => {
     const daysInMonth = new Date(year, month + 1, 0).getDate();
@@ -280,106 +342,233 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     setActiveTab('STAFF_SUMMARY');
   };
 
-  const paymentTransactions = data.transactions.filter(t => t.category === 'Payment' || t.category === 'Salary' || t.category === 'Sale' || expenseCategories.includes(t.category)).slice().reverse();
+  const paymentTransactions = useMemo(() => {
+    const base = data.transactions
+      .filter(t => t.category === 'Payment' || t.category === 'Salary' || t.category === 'Sale' || expenseCategories.includes(t.category))
+      .slice()
+      .sort((a, b) => (new Date(b.date).getTime() || 0) - (new Date(a.date).getTime() || 0));
+
+    const q = txSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(tx => {
+      const partyName = resolveTxParty(tx)?.party?.name || tx.partyName || '';
+      const mode = tx.paymentMode || '';
+      const ref = tx.paymentRef || '';
+      return `${partyName} ${tx.description} ${mode} ${ref} ${tx.category}`.toLowerCase().includes(q);
+    });
+  }, [data.transactions, data.customers, data.suppliers, data.others, txSearch]);
+
+  const payrollYearOptions = useMemo(() => {
+    const maxYear = Math.max(2027, new Date().getFullYear() + 1);
+    return Array.from({ length: maxYear - 2023 + 1 }, (_, i) => 2023 + i);
+  }, []);
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-3 gap-8 animate-in fade-in duration-500 pb-20 no-print">
+    <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 animate-in fade-in duration-500 pb-20 no-print">
       <div className="xl:col-span-1">
-        <div className={`bg-white rounded-[2.5rem] border shadow-sm overflow-hidden sticky top-6 transition-all ${editingTxId ? 'border-amber-400 ring-4 ring-amber-50' : 'border-slate-200'}`}>
-          <div className={`p-8 border-b transition-colors ${editingTxId ? 'bg-amber-600' : 'bg-slate-900'} text-white`}>
+        <div className={`bg-white rounded-[2rem] border shadow-sm overflow-hidden sticky top-5 transition-all ${editingTxId ? 'border-amber-400 ring-4 ring-amber-50' : 'border-slate-200'}`}>
+          <div className={`px-6 py-4 border-b transition-colors ${editingTxId ? 'bg-amber-600' : 'bg-slate-900'} text-white`}>
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-4">
-                <div className={`p-3 rounded-2xl shadow-xl shadow-blue-500/20 ${editingTxId ? 'bg-white text-amber-600' : 'bg-blue-600 text-white'}`}>{editingTxId ? <Edit2 size={24} /> : <HandCoins size={24} />}</div>
-                <div><h3 className="font-black text-sm uppercase tracking-widest">{editingTxId ? 'Modify Entry' : 'Vault Posting'}</h3><p className="text-[10px] text-white/60 font-black uppercase mt-1 tracking-widest">Master Payment Console</p></div>
+              <div className="flex items-center gap-3">
+                <div className={`p-2.5 rounded-xl shadow-lg ${editingTxId ? 'bg-white text-amber-600' : 'bg-blue-600 text-white'}`}>{editingTxId ? <Edit2 size={18} /> : <HandCoins size={18} />}</div>
+                <div><h3 className="font-black text-xs uppercase tracking-widest">{editingTxId ? 'Modify Entry' : 'Vault Posting'}</h3><p className="text-[9px] text-white/60 font-black uppercase mt-0.5 tracking-widest">Master Payment Console</p></div>
               </div>
-              {editingTxId && <button onClick={resetForm} className="p-2 bg-white/20 hover:bg-white/30 rounded-xl transition-all"><X size={20} /></button>}
+              {editingTxId && <button onClick={resetForm} className="p-1.5 bg-white/20 hover:bg-white/30 rounded-lg transition-all"><X size={16} /></button>}
             </div>
           </div>
-          <div className="p-8 space-y-8">
-            <div className="space-y-4">
-              <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Account Cluster</label>
-              <div className="grid grid-cols-3 gap-2 bg-slate-100 p-1.5 rounded-2xl">
+          <div className="p-5 space-y-4">
+            {toastMsg && (
+              <div className={`px-3.5 py-2.5 rounded-xl text-[11px] font-bold flex items-center justify-between border ${toastMsg.tone === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+                <span>{toastMsg.text}</span>
+                <button onClick={() => setToastMsg(null)} className="opacity-60 hover:opacity-100"><X size={14} /></button>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Account Cluster</label>
+              <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
                 {(['CUSTOMER', 'SUPPLIER', 'OTHER'] as const).map(cat => (
-                  <button key={cat} disabled={!!editingTxId} onClick={() => {setPartyCategory(cat); setPayPartyId(''); setIsSalaryDisbursal(false);}} className={`py-3 text-[9px] font-black rounded-xl transition-all uppercase tracking-widest ${partyCategory === cat ? 'bg-white text-slate-900 shadow-md' : 'text-slate-500 hover:text-slate-800'} disabled:opacity-50`}>{cat === 'OTHER' ? 'STAFF' : cat}</button>
+                  <button key={cat} disabled={!!editingTxId} onClick={() => {setPartyCategory(cat); setPayPartyId(''); setIsSalaryDisbursal(false);}} className={`py-2 text-[9px] font-black rounded-lg transition-all uppercase tracking-widest ${partyCategory === cat ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'} disabled:opacity-50`}>{cat === 'OTHER' ? 'STAFF' : cat}</button>
                 ))}
               </div>
             </div>
-            <div className="space-y-4">
-              <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Vector Type</label>
-              <div className="flex gap-2 bg-slate-100 p-1.5 rounded-2xl">
-                <button onClick={() => {setPayType('COLLECT'); setIsSalaryDisbursal(false);}} className={`flex-1 py-4 text-[10px] font-black rounded-xl transition-all uppercase tracking-widest ${payType === 'COLLECT' ? 'bg-blue-600 text-white shadow-xl' : 'text-slate-500 hover:bg-slate-200'}`}>RECOVERY</button>
-                <button onClick={() => setPayType('PAY')} className={`flex-1 py-4 text-[10px] font-black rounded-xl transition-all uppercase tracking-widest ${payType === 'PAY' ? 'bg-rose-600 text-white shadow-xl' : 'text-slate-500 hover:bg-slate-200'}`}>SETTLEMENT</button>
+
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Vector Type</label>
+              <div className="flex gap-1.5 bg-slate-100 p-1 rounded-xl">
+                <button onClick={() => {setPayType('COLLECT'); setIsSalaryDisbursal(false);}} className={`flex-1 py-2.5 text-[10px] font-black rounded-lg transition-all uppercase tracking-widest ${payType === 'COLLECT' ? 'bg-blue-600 text-white shadow' : 'text-slate-500 hover:bg-slate-200'}`}>Recovery</button>
+                <button onClick={() => setPayType('PAY')} className={`flex-1 py-2.5 text-[10px] font-black rounded-lg transition-all uppercase tracking-widest ${payType === 'PAY' ? 'bg-rose-600 text-white shadow' : 'text-slate-500 hover:bg-slate-200'}`}>Settlement</button>
               </div>
             </div>
-            <div className="space-y-6 pt-4 border-t border-slate-50">
-              <div className="space-y-2">
-                <div className="flex justify-between items-center mb-1 px-1"><label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em]">Transaction Date</label></div>
-                <input type="date" className="w-full border-2 border-slate-50 rounded-2xl p-5 text-sm font-bold outline-none focus:border-blue-500 bg-slate-50 shadow-inner" value={paymentDate} onChange={e => setPaymentDate(e.target.value)} />
+
+            <div className="space-y-3.5 pt-2 border-t border-slate-100">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Date</label>
+                  <input type="date" className="w-full border-2 border-slate-100 rounded-xl px-3 py-2.5 text-xs font-bold outline-none focus:border-blue-500 bg-slate-50" value={paymentDate} onChange={e => setPaymentDate(e.target.value)} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Mode</label>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(['CASH', 'UPI', 'BANK', 'CHEQUE'] as const).map(mode => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setPaymentMode(mode)}
+                        className={`py-1 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all ${paymentMode === mode ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
-              <div className="space-y-2">
-                <div className="flex justify-between items-center mb-1 px-1"><label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em]">Target Account</label></div>
-                <select disabled={!!editingTxId} className="w-full border-2 border-slate-50 rounded-2xl p-5 text-sm font-bold outline-none focus:border-blue-500 bg-slate-50 shadow-inner appearance-none disabled:opacity-50" value={payPartyId} onChange={e => setPayPartyId(e.target.value)}>
+
+              <div className="space-y-1">
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Target Account</label>
+                <select disabled={!!editingTxId} className="w-full border-2 border-slate-100 rounded-xl px-3 py-2.5 text-xs font-bold outline-none focus:border-blue-500 bg-slate-50 disabled:opacity-50" value={payPartyId} onChange={e => setPayPartyId(e.target.value)}>
                   <option value="">Choose Identity...</option>
-                  {parties.map(p => <option key={p.id} value={p.id}>{p.name} [Bal: ₹{p.outstandingBalance.toLocaleString()}]</option>)}
+                  {parties.map(p => <option key={p.id} value={p.id}>{p.name} [Bal: ₹{p.outstandingBalance.toLocaleString('en-IN')}]</option>)}
                 </select>
               </div>
-              
-              {/* Special Salary Checkbox for Staff */}
+
               {partyCategory === 'OTHER' && payType === 'PAY' && (
-                 <div onClick={() => setIsSalaryDisbursal(!isSalaryDisbursal)} className={`p-4 rounded-xl border-2 cursor-pointer flex items-center gap-3 transition-all ${isSalaryDisbursal ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-100'}`}>
-                    <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center ${isSalaryDisbursal ? 'border-blue-600 bg-blue-600' : 'border-slate-300'}`}>
-                       {isSalaryDisbursal && <CheckCircle2 size={12} className="text-white"/>}
+                 <div onClick={() => setIsSalaryDisbursal(!isSalaryDisbursal)} className={`px-3 py-2 rounded-xl border-2 cursor-pointer flex items-center gap-2.5 transition-all ${isSalaryDisbursal ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-100'}`}>
+                    <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${isSalaryDisbursal ? 'border-blue-600 bg-blue-600' : 'border-slate-300'}`}>
+                       {isSalaryDisbursal && <CheckCircle2 size={10} className="text-white"/>}
                     </div>
-                    <span className="text-xs font-black uppercase tracking-widest">Mark as Salary Disbursal</span>
+                    <span className="text-[10px] font-black uppercase tracking-widest">Mark as Salary Disbursal</span>
                  </div>
               )}
 
-              <div className="space-y-3">
-                <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Currency (INR)</label>
-                <div className="relative"><input type="number" className="w-full border-2 border-slate-50 rounded-[1.5rem] p-6 text-3xl font-black outline-none focus:border-blue-500 bg-slate-50 shadow-inner pl-14" placeholder="0.00" value={payAmount} onChange={e => setPayAmount(e.target.value)} /><IndianRupee className="absolute left-6 top-1/2 -translate-y-1/2 text-slate-300" size={28} /></div>
+              <div className="space-y-1">
+                <div className="flex justify-between items-center px-1">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Amount (INR)</label>
+                  {selectedParty && selectedParty.outstandingBalance > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPayAmount(String(selectedParty.outstandingBalance))}
+                      className="text-[9px] font-black uppercase tracking-wider text-blue-600 hover:underline"
+                    >
+                      Fill Due: ₹{selectedParty.outstandingBalance.toLocaleString('en-IN')}
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <input type="number" className="w-full border-2 border-slate-100 rounded-xl py-3 pr-4 pl-10 text-2xl font-black outline-none focus:border-blue-500 bg-slate-50 tabular-nums" placeholder="0.00" value={payAmount} onChange={e => setPayAmount(e.target.value)} />
+                  <IndianRupee className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-300" size={20} />
+                </div>
               </div>
-              <div className="flex gap-4">
-                {editingTxId && <button onClick={resetForm} className="flex-1 py-6 rounded-[1.8rem] font-black text-[11px] bg-slate-100 text-slate-500 uppercase tracking-[0.25em] transition-all">Discard</button>}
-                <button onClick={handlePostPayment} className={`flex-[2] py-6 rounded-[1.8rem] font-black text-[11px] transition-all active:scale-95 shadow-2xl uppercase tracking-[0.25em] text-white ${editingTxId ? 'bg-amber-600 shadow-amber-100' : payType === 'COLLECT' ? 'bg-slate-900 shadow-slate-100' : 'bg-rose-600 shadow-rose-100'}`}>{editingTxId ? 'Update Posting' : 'Confirm Entry'}</button>
+
+              <div className="space-y-1">
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Txn ID / Ref # <span className="text-slate-300 normal-case font-semibold">(Optional)</span></label>
+                <input
+                  type="text"
+                  className="w-full border-2 border-slate-100 rounded-xl px-3 py-2.5 text-xs font-bold uppercase outline-none focus:border-blue-500 bg-slate-50"
+                  placeholder={paymentMode === 'UPI' ? 'UPI UTR / Ref No.' : paymentMode === 'BANK' ? 'NEFT / RTGS / IMPS UTR' : paymentMode === 'CHEQUE' ? 'Cheque Number' : 'Receipt / Slip Ref #'}
+                  value={paymentRef}
+                  onChange={e => setPaymentRef(e.target.value.toUpperCase())}
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Remarks <span className="text-slate-300 normal-case font-semibold">(Optional)</span></label>
+                <input
+                  type="text"
+                  className="w-full border-2 border-slate-100 rounded-xl px-3 py-2 text-xs font-semibold outline-none focus:border-blue-500 bg-slate-50"
+                  placeholder="Invoice #, settlement note..."
+                  value={payRemarks}
+                  onChange={e => setPayRemarks(e.target.value)}
+                />
+              </div>
+
+              <div className="flex gap-2.5 pt-1">
+                {editingTxId && <button onClick={resetForm} className="flex-1 py-3.5 rounded-xl font-black text-[10px] bg-slate-100 text-slate-500 uppercase tracking-widest transition-all">Discard</button>}
+                <button onClick={handlePostPayment} className={`flex-[2] py-3.5 rounded-xl font-black text-[10px] transition-all active:scale-95 shadow-lg uppercase tracking-widest text-white ${editingTxId ? 'bg-amber-600' : payType === 'COLLECT' ? 'bg-slate-900 hover:bg-slate-800' : 'bg-rose-600 hover:bg-rose-700'}`}>{editingTxId ? 'Update Posting' : 'Confirm Entry'}</button>
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      <div className="xl:col-span-2 space-y-8">
-        <div className="bg-white rounded-[3rem] border border-slate-200 shadow-sm overflow-hidden flex flex-col min-h-[800px]">
+      <div className="xl:col-span-2 space-y-6">
+        <div className="bg-white rounded-[2rem] border border-slate-200 shadow-sm overflow-hidden flex flex-col min-h-[680px]">
           <div className="p-1 border-b border-slate-100 bg-slate-50/50 flex items-center justify-start overflow-x-auto custom-scrollbar">
-            <button onClick={() => setActiveTab('LEDGER')} className={`px-8 py-5 text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-3 transition-all shrink-0 ${activeTab === 'LEDGER' ? 'bg-white text-slate-900 border-r border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><History size={16} /> Transaction Audit</button>
-            <button onClick={() => setActiveTab('STAFF_SUMMARY')} className={`px-8 py-5 text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-3 transition-all shrink-0 ${activeTab === 'STAFF_SUMMARY' ? 'bg-white text-slate-600 border-l border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><UsersIcon size={16} /> Staff Directory</button>
-            <button onClick={() => setActiveTab('ATTENDANCE')} className={`px-8 py-5 text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-3 transition-all shrink-0 ${activeTab === 'ATTENDANCE' ? 'bg-white text-indigo-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><CalendarCheck size={16} /> Attendance</button>
-            <button onClick={() => setActiveTab('PAYROLL_GEN')} className={`px-8 py-5 text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-3 transition-all shrink-0 ${activeTab === 'PAYROLL_GEN' ? 'bg-white text-blue-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><Calculator size={16} /> Process Payroll</button>
+            <button onClick={() => setActiveTab('LEDGER')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'LEDGER' ? 'bg-white text-slate-900 border-r border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><History size={15} /> Transaction Audit</button>
+            <button onClick={() => setActiveTab('STAFF_SUMMARY')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'STAFF_SUMMARY' ? 'bg-white text-slate-600 border-l border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><UsersIcon size={15} /> Staff Directory</button>
+            <button onClick={() => setActiveTab('ATTENDANCE')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'ATTENDANCE' ? 'bg-white text-indigo-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><CalendarCheck size={15} /> Attendance</button>
+            <button onClick={() => setActiveTab('PAYROLL_GEN')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'PAYROLL_GEN' ? 'bg-white text-blue-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><Calculator size={15} /> Process Payroll</button>
           </div>
-          
+
           <div className="overflow-x-auto flex-1">
             {activeTab === 'LEDGER' && (
-              <table className="w-full text-left">
-                <thead className="bg-slate-50/50 text-slate-400 font-black uppercase text-[10px] tracking-[0.2em] border-b border-slate-100">
-                  <tr><th className="px-10 py-6">Timeline</th><th className="px-6 py-6">Entity Profile</th><th className="px-6 py-6">Narration</th><th className="px-6 py-6 text-right">Inflow (+)</th><th className="px-6 py-6 text-right">Outflow (-)</th><th className="px-10 py-6 text-center">Action</th></tr>
-                </thead>
-                <tbody className="divide-y divide-slate-50">
-                  {paymentTransactions.map(tx => (
-                    <tr key={tx.id} className={`hover:bg-slate-50/30 transition-all group ${editingTxId === tx.id ? 'bg-amber-50/50' : ''}`}>
-                      <td className="px-10 py-6 whitespace-nowrap"><span className="font-black text-slate-700 text-xs tabular-nums">{new Date(tx.date).toLocaleDateString()}</span></td>
-                      <td className="px-6 py-6"><span className="font-black text-slate-700 text-[11px] uppercase tracking-tight truncate max-w-[150px]">{[...data.customers, ...data.suppliers, ...data.others].find(p => tx.description.includes(p.name))?.name || 'Direct Entry'}</span></td>
-                      <td className="px-6 py-6 font-bold text-slate-500 text-[11px] uppercase tracking-tighter line-clamp-2">{tx.description}</td>
-                      <td className="px-6 py-6 text-right">{tx.type === 'CREDIT' ? <span className="font-black text-emerald-600 text-sm tabular-nums">₹{tx.amount.toLocaleString()}</span> : '—'}</td>
-                      <td className="px-6 py-6 text-right">{tx.type === 'DEBIT' ? <span className="font-black text-rose-600 text-sm tabular-nums">₹{tx.amount.toLocaleString()}</span> : '—'}</td>
-                      <td className="px-10 py-6">
-                        <div className="flex justify-center gap-2">
-                           <button onClick={() => handleEditTransaction(tx)} className="p-2.5 bg-white text-slate-300 hover:text-blue-600 rounded-xl transition-all border border-slate-100 shadow-sm"><Edit2 size={14}/></button>
-                           <button onClick={() => handleDeleteTransaction(tx.id)} className="p-2.5 bg-white text-slate-300 hover:text-rose-600 rounded-xl transition-all border border-slate-100 shadow-sm"><Trash2 size={14}/></button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <div>
+                <div className="px-6 py-3.5 border-b border-slate-100 bg-slate-50/40 flex flex-wrap items-center justify-between gap-3">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={txSearch}
+                      onChange={e => setTxSearch(e.target.value)}
+                      placeholder="Search party, Txn ID, mode, remarks..."
+                      className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                    {paymentTransactions.length} {paymentTransactions.length === 1 ? 'Entry' : 'Entries'}
+                  </span>
+                </div>
+                <table className="w-full text-left">
+                  <thead className="bg-slate-50/50 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b border-slate-100">
+                    <tr><th className="px-5 py-4">Date</th><th className="px-4 py-4">Entity &amp; Mode</th><th className="px-4 py-4">Narration / Txn ID</th><th className="px-4 py-4 text-right">Inflow (+)</th><th className="px-4 py-4 text-right">Outflow (-)</th><th className="px-5 py-4 text-center">Actions</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50">
+                    {paymentTransactions.map(tx => {
+                      const resolved = resolveTxParty(tx);
+                      const mode = tx.paymentMode || tx.description.match(/\[(CASH|UPI|BANK|CHEQUE)\]/)?.[1];
+                      const refVal = tx.paymentRef || tx.description.match(/Txn(?:\s*Ref)?:\s*([A-Z0-9\-/]+)/i)?.[1];
+                      const waUrl = getTxWhatsAppUrl(tx);
+                      return (
+                        <tr key={tx.id} className={`hover:bg-slate-50/50 transition-all group ${editingTxId === tx.id ? 'bg-amber-50/50' : ''}`}>
+                          <td className="px-5 py-4 whitespace-nowrap"><span className="font-black text-slate-700 text-xs tabular-nums">{new Date(tx.date).toLocaleDateString('en-IN')}</span></td>
+                          <td className="px-4 py-4">
+                            <span className="font-black text-slate-800 text-[11px] uppercase tracking-tight block truncate max-w-[160px]">{resolved?.party?.name || tx.partyName || 'Direct Entry'}</span>
+                            {mode && <span className="inline-block mt-1 px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded text-[9px] font-black uppercase tracking-wider">{mode}</span>}
+                          </td>
+                          <td className="px-4 py-4">
+                            {refVal && <span className="inline-block mb-1 px-2 py-0.5 bg-indigo-50 text-indigo-700 rounded text-[9px] font-black uppercase tracking-wider">Txn: {refVal}</span>}
+                            <p className="font-semibold text-slate-500 text-[11px] leading-snug line-clamp-2 max-w-[260px]">{tx.description}</p>
+                          </td>
+                          <td className="px-4 py-4 text-right whitespace-nowrap">{tx.type === 'CREDIT' ? <span className="font-black text-emerald-600 text-sm tabular-nums">₹{tx.amount.toLocaleString('en-IN')}</span> : '—'}</td>
+                          <td className="px-4 py-4 text-right whitespace-nowrap">{tx.type === 'DEBIT' ? <span className="font-black text-rose-600 text-sm tabular-nums">₹{tx.amount.toLocaleString('en-IN')}</span> : '—'}</td>
+                          <td className="px-5 py-4">
+                            <div className="flex justify-center gap-1.5">
+                              {waUrl && (
+                                <a
+                                  href={waUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title="Send WhatsApp Payment Receipt"
+                                  className="p-2 bg-emerald-50 text-emerald-600 hover:bg-emerald-600 hover:text-white rounded-lg transition-all border border-emerald-100"
+                                >
+                                  <MessageCircle size={13} />
+                                </a>
+                              )}
+                              <button onClick={() => handleEditTransaction(tx)} title="Edit Entry" className="p-2 bg-white text-slate-400 hover:text-blue-600 rounded-lg transition-all border border-slate-100 shadow-sm"><Edit2 size={13}/></button>
+                              <button onClick={() => handleDeleteTransaction(tx.id)} title="Delete Entry" className="p-2 bg-white text-slate-400 hover:text-rose-600 rounded-lg transition-all border border-slate-100 shadow-sm"><Trash2 size={13}/></button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {paymentTransactions.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-16 text-center text-xs font-bold text-slate-400 uppercase tracking-widest">No matching payment entries found</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             )}
 
             {activeTab === 'STAFF_SUMMARY' && (
@@ -480,7 +669,7 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
                         {Array.from({length: 12}, (_, i) => <option key={i} value={i}>{new Date(2000, i).toLocaleString('default', {month: 'long'})}</option>)}
                      </select>
                      <select className="bg-slate-50 border-2 border-slate-200 rounded-xl p-3 font-bold text-slate-700 outline-none" value={payrollYear} onChange={e => setPayrollYear(Number(e.target.value))}>
-                        {[2023, 2024, 2025, 2026].map(y => <option key={y} value={y}>{y}</option>)}
+                        {payrollYearOptions.map(y => <option key={y} value={y}>{y}</option>)}
                      </select>
                      <button onClick={handleBatchPayroll} className="ml-auto px-6 py-3 bg-blue-600 text-white rounded-xl font-black text-[10px] uppercase tracking-widest shadow-xl hover:bg-blue-700 transition-all flex items-center gap-2"><Calculator size={16}/> Calculate & Accrue</button>
                   </div>

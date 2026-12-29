@@ -171,7 +171,11 @@ export interface Transaction {
   description: string;
   amount: number;
   type: 'DEBIT' | 'CREDIT';
-  category: string; 
+  category: string;
+  paymentMode?: 'CASH' | 'BANK' | 'UPI' | 'CHEQUE';
+  paymentRef?: string;
+  partyId?: string;
+  partyName?: string;
 }
 
 export type CrmStage = 'NEW' | 'QUALIFIED' | 'PROPOSITION' | 'WON';

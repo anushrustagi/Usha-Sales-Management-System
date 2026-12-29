@@ -3,11 +3,14 @@ import React, { useState, useEffect, useRef } from 'react';
 import { AppData, CompanyProfile } from '../types';
 import {
   LocalBackupEntry,
+  AutoBackupSettings,
   getLocalBackups,
   saveLocalBackup,
   deleteLocalBackup,
   sanitizeData,
-  isValidBackupPayload
+  isValidBackupPayload,
+  getAutoBackupSettings,
+  saveAutoBackupSettings
 } from '../db';
 import { Save, Building2, MapPin, Phone, Mail, FileText, Landmark, Trash2, ShieldCheck, CheckCircle2, Percent, Download, Upload, AlertTriangle, ListFilter, Plus, Tag, Database, Activity, HardDrive, Image as ImageIcon, Camera, X, ShieldEllipsis, ShieldAlert, AlertCircle, BrainCircuit, Eye, EyeOff, Receipt, RotateCcw, Clock } from 'lucide-react';
 
@@ -26,6 +29,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
   const [storageUsed, setStorageUsed] = useState('0 KB');
   const [showApiKey, setShowApiKey] = useState(false);
   const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
+  const [autoBackupSettings, setAutoBackupSettings] = useState<AutoBackupSettings>(() => getAutoBackupSettings());
   const [backupLabel, setBackupLabel] = useState('');
   const [pendingRestore, setPendingRestore] = useState<{ label: string; createdAt?: string; origin?: string; data: AppData } | null>(null);
   const [pendingDeleteBackup, setPendingDeleteBackup] = useState<LocalBackupEntry | null>(null);
@@ -44,6 +48,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
     const size = new Blob([JSON.stringify(data)]).size;
     setStorageUsed((size / 1024).toFixed(2) + ' KB');
     setLocalBackups(getLocalBackups());
+    setAutoBackupSettings(getAutoBackupSettings());
   }, [data]);
 
   const handleSaveAll = () => {
@@ -375,6 +380,44 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
               </div>
             </div>
 
+            <div className="p-4 rounded-2xl bg-white border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <p className="text-[10px] font-black text-slate-700 uppercase tracking-[0.2em]">Automatic Daily Local Backup</p>
+                <p className="text-[10px] font-bold text-slate-400">
+                  {autoBackupSettings.enabled
+                    ? `Enabled • Last saved: ${autoBackupSettings.lastRunDate || 'Scheduled on next activity'}`
+                    : 'Paused • Enable to automatically save one backup per day'}
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <select
+                  value={autoBackupSettings.maxDailyBackups}
+                  onChange={e => {
+                    const next = saveAutoBackupSettings({ ...autoBackupSettings, maxDailyBackups: Number(e.target.value) });
+                    setAutoBackupSettings(next);
+                    showToast(`Keeping last ${next.maxDailyBackups} daily backups`);
+                  }}
+                  className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[10px] font-black text-slate-700 outline-none"
+                >
+                  <option value={3}>Keep 3 days</option>
+                  <option value={7}>Keep 7 days</option>
+                  <option value={14}>Keep 14 days</option>
+                  <option value={30}>Keep 30 days</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = saveAutoBackupSettings({ ...autoBackupSettings, enabled: !autoBackupSettings.enabled });
+                    setAutoBackupSettings(next);
+                    showToast(next.enabled ? 'Daily auto-backup enabled' : 'Daily auto-backup paused');
+                  }}
+                  className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${autoBackupSettings.enabled ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}
+                >
+                  {autoBackupSettings.enabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
             <div className="flex flex-col sm:flex-row gap-3">
               <input
                 type="text"
@@ -405,11 +448,13 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
                         <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md tracking-wider ${
                           bkp.source === 'AUTO_SAFETY'
                             ? 'bg-amber-50 text-amber-700'
+                            : bkp.source === 'AUTO_DAILY'
+                            ? 'bg-indigo-50 text-indigo-700'
                             : bkp.source === 'IMPORTED'
                             ? 'bg-blue-50 text-blue-700'
                             : 'bg-emerald-50 text-emerald-700'
                         }`}>
-                          {bkp.source === 'AUTO_SAFETY' ? 'Safety' : bkp.source === 'IMPORTED' ? 'Imported' : 'Manual'}
+                          {bkp.source === 'AUTO_SAFETY' ? 'Safety' : bkp.source === 'AUTO_DAILY' ? 'Auto Daily' : bkp.source === 'IMPORTED' ? 'Imported' : 'Manual'}
                         </span>
                       </div>
                       <div className="flex items-center gap-3 text-[10px] font-bold text-slate-400 flex-wrap">

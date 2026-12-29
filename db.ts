@@ -3,12 +3,19 @@ import { AppData, CompanyProfile, AuthState, FollowUpMilestone, MarketingAutomat
 
 const STORAGE_KEY = 'usha_sales_corp_data';
 const LOCAL_BACKUPS_KEY = 'usha_sales_corp_local_backups';
+const AUTO_BACKUP_SETTINGS_KEY = 'usha_sales_corp_auto_backup_settings';
+
+export interface AutoBackupSettings {
+  enabled: boolean;
+  maxDailyBackups: number;
+  lastRunDate?: string;
+}
 
 export interface LocalBackupEntry {
   id: string;
   label: string;
   createdAt: string;
-  source: 'MANUAL' | 'IMPORTED' | 'AUTO_SAFETY';
+  source: 'MANUAL' | 'IMPORTED' | 'AUTO_SAFETY' | 'AUTO_DAILY';
   sizeBytes: number;
   counts: {
     invoices: number;
@@ -238,6 +245,8 @@ export const saveLocalBackup = (
   const defaultLabel =
     source === 'AUTO_SAFETY'
       ? `Safety Backup (${now.toLocaleDateString()})`
+      : source === 'AUTO_DAILY'
+      ? `Daily Auto Backup (${now.toLocaleDateString()})`
       : source === 'IMPORTED'
       ? `Imported Backup (${now.toLocaleDateString()})`
       : `Local Backup (${now.toLocaleDateString()})`;
@@ -278,5 +287,76 @@ export const deleteLocalBackup = (id: string): LocalBackupEntry[] => {
     console.error('Failed to update local backups', e);
   }
   return updated;
+};
+
+const getLocalTodayKey = (): string => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+};
+
+export const getAutoBackupSettings = (): AutoBackupSettings => {
+  try {
+    const raw = localStorage.getItem(AUTO_BACKUP_SETTINGS_KEY);
+    if (!raw) return { enabled: true, maxDailyBackups: 7 };
+    const parsed = JSON.parse(raw);
+    return {
+      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+      maxDailyBackups: Number(parsed.maxDailyBackups) > 0 ? Number(parsed.maxDailyBackups) : 7,
+      lastRunDate: typeof parsed.lastRunDate === 'string' ? parsed.lastRunDate : undefined
+    };
+  } catch {
+    return { enabled: true, maxDailyBackups: 7 };
+  }
+};
+
+export const saveAutoBackupSettings = (settings: AutoBackupSettings): AutoBackupSettings => {
+  try {
+    localStorage.setItem(AUTO_BACKUP_SETTINGS_KEY, JSON.stringify(settings));
+  } catch (e) {
+    console.error('Failed to save auto backup settings', e);
+  }
+  return settings;
+};
+
+export const ensureDailyAutoBackup = (data: AppData): { created: boolean; backups?: LocalBackupEntry[]; settings: AutoBackupSettings } => {
+  const settings = getAutoBackupSettings();
+  const today = getLocalTodayKey();
+  if (!settings.enabled || settings.lastRunDate === today) {
+    return { created: false, settings };
+  }
+
+  const hasData =
+    (data.invoices?.length || 0) > 0 ||
+    (data.customers?.length || 0) > 0 ||
+    (data.products?.length || 0) > 0 ||
+    (data.transactions?.length || 0) > 0;
+  if (!hasData) {
+    return { created: false, settings };
+  }
+
+  const res = saveLocalBackup(data, `Daily Auto Backup (${today})`, 'AUTO_DAILY');
+  if (!res.ok || !res.backups) {
+    return { created: false, settings };
+  }
+
+  // Keep only the newest maxDailyBackups AUTO_DAILY snapshots; preserve MANUAL/IMPORTED/SAFETY
+  let autoDailySeen = 0;
+  const pruned = res.backups.filter(b => {
+    if (b.source !== 'AUTO_DAILY') return true;
+    autoDailySeen += 1;
+    return autoDailySeen <= settings.maxDailyBackups;
+  });
+
+  if (pruned.length !== res.backups.length) {
+    try {
+      localStorage.setItem(LOCAL_BACKUPS_KEY, JSON.stringify(pruned));
+    } catch {
+      // ignore pruning error
+    }
+  }
+
+  const nextSettings: AutoBackupSettings = { ...settings, lastRunDate: today };
+  saveAutoBackupSettings(nextSettings);
+  return { created: true, backups: pruned, settings: nextSettings };
 };
 

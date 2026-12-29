@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { ViewType, AppData } from './types';
-import { loadData, saveData } from './db';
+import { loadData, saveData, ensureDailyAutoBackup } from './db';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import Dashboard from './components/Dashboard';
@@ -132,6 +132,12 @@ const App: React.FC = () => {
       cancelled = true;
     };
   }, [isAuthenticated]);
+
+  // Automatic daily local backup snapshot (kept cleanly in localStorage)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    ensureDailyAutoBackup(data);
+  }, [isAuthenticated, data.invoices.length, data.customers.length, data.products.length]);
 
   const navigateTo = useCallback((view: ViewType, filter: string | null = null) => {
     setGlobalFilter(filter);
