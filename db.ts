@@ -2,6 +2,22 @@
 import { AppData, CompanyProfile, AuthState, FollowUpMilestone, MarketingAutomationSettings, Invoice } from './types';
 
 const STORAGE_KEY = 'usha_sales_corp_data';
+const LOCAL_BACKUPS_KEY = 'usha_sales_corp_local_backups';
+
+export interface LocalBackupEntry {
+  id: string;
+  label: string;
+  createdAt: string;
+  source: 'MANUAL' | 'IMPORTED' | 'AUTO_SAFETY';
+  sizeBytes: number;
+  counts: {
+    invoices: number;
+    customers: number;
+    products: number;
+    transactions: number;
+  };
+  data: AppData;
+}
 
 const getBridge = () => (window as any).pywebview?.api;
 
@@ -121,7 +137,7 @@ export const loadData = (): AppData => {
   }
 };
 
-const sanitizeData = (parsed: any): AppData => {
+export const sanitizeData = (parsed: any): AppData => {
     if (!parsed.auth) parsed.auth = defaultAuth;
     if (!parsed.companyProfile) parsed.companyProfile = defaultProfile;
     if (!parsed.companyProfile.bankDetails) parsed.companyProfile.bankDetails = defaultProfile.bankDetails;
@@ -188,3 +204,79 @@ export const saveData = async (data: AppData) => {
     }
   }
 };
+
+export const getLocalBackups = (): LocalBackupEntry[] => {
+  try {
+    const raw = localStorage.getItem(LOCAL_BACKUPS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+export const isValidBackupPayload = (obj: any): boolean => {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  return Boolean(
+    obj.companyProfile ||
+    Array.isArray(obj.invoices) ||
+    Array.isArray(obj.products) ||
+    Array.isArray(obj.customers) ||
+    Array.isArray(obj.transactions)
+  );
+};
+
+export const saveLocalBackup = (
+  backupData: AppData,
+  label?: string,
+  source: LocalBackupEntry['source'] = 'MANUAL'
+): { ok: boolean; entry?: LocalBackupEntry; backups?: LocalBackupEntry[]; error?: string } => {
+  const clean = sanitizeData(JSON.parse(JSON.stringify(backupData)));
+  const serializedData = JSON.stringify(clean);
+  const now = new Date();
+  const defaultLabel =
+    source === 'AUTO_SAFETY'
+      ? `Safety Backup (${now.toLocaleDateString()})`
+      : source === 'IMPORTED'
+      ? `Imported Backup (${now.toLocaleDateString()})`
+      : `Local Backup (${now.toLocaleDateString()})`;
+
+  const entry: LocalBackupEntry = {
+    id: `bkp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    label: (label || '').trim() || defaultLabel,
+    createdAt: now.toISOString(),
+    source,
+    sizeBytes: new Blob([serializedData]).size,
+    counts: {
+      invoices: clean.invoices.length,
+      customers: clean.customers.length,
+      products: clean.products.length,
+      transactions: clean.transactions?.length || 0
+    },
+    data: clean
+  };
+
+  const existing = getLocalBackups();
+  const updated = [entry, ...existing];
+  try {
+    localStorage.setItem(LOCAL_BACKUPS_KEY, JSON.stringify(updated));
+    return { ok: true, entry, backups: updated };
+  } catch {
+    return {
+      ok: false,
+      error: 'Browser local storage is full. Please delete older local backups or download a JSON file instead.'
+    };
+  }
+};
+
+export const deleteLocalBackup = (id: string): LocalBackupEntry[] => {
+  const updated = getLocalBackups().filter(b => b.id !== id);
+  try {
+    localStorage.setItem(LOCAL_BACKUPS_KEY, JSON.stringify(updated));
+  } catch (e) {
+    console.error('Failed to update local backups', e);
+  }
+  return updated;
+};
+
