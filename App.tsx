@@ -17,7 +17,10 @@ import Budgeting from './components/Budgeting';
 import Planner from './components/Planner';
 import Brain from './components/Brain';
 import Forecasting from './components/Forecasting';
+import MarketingAutomation from './components/MarketingAutomation';
 import Login from './components/Login';
+import { toLocalDateKey } from './services/marketingEngine';
+import { fetchServerMarketingLogs, syncMarketingStateToServer, triggerServerDailyScheduler } from './services/marketingClientApi';
 import { Search, Command, X, ArrowRight, User, Package, Calculator } from 'lucide-react';
 
 const App: React.FC = () => {
@@ -82,6 +85,54 @@ const App: React.FC = () => {
     saveData(updated);
   };
 
+  // Daily automated follow-up & seasonal campaign background check
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+
+    const syncAndCheckDaily = async () => {
+      const serverLogsRes = await fetchServerMarketingLogs();
+      if (cancelled) return;
+
+      let mergedLogs = data.marketingLogs;
+      if (serverLogsRes?.marketingLogs?.length) {
+        const existingIds = new Set(data.marketingLogs.map(l => l.id));
+        const fresh = serverLogsRes.marketingLogs.filter(l => !existingIds.has(l.id));
+        if (fresh.length > 0) {
+          mergedLogs = [...data.marketingLogs, ...fresh];
+          updateData({ marketingLogs: mergedLogs });
+        }
+      }
+
+      const todayKey = toLocalDateKey(new Date());
+      if (data.marketingSettings?.autoRunDaily && data.marketingSettings?.lastAutoRunDate !== todayKey) {
+        await syncMarketingStateToServer({ ...data, marketingLogs: mergedLogs });
+        const runRes = await triggerServerDailyScheduler();
+        if (!cancelled && runRes?.ok && runRes.configured) {
+          const existingIds = new Set(mergedLogs.map(l => l.id));
+          const newRunLogs = runRes.newLogs.filter(l => !existingIds.has(l.id));
+          updateData({
+            marketingLogs: [...mergedLogs, ...newRunLogs],
+            seasonalCampaigns: data.seasonalCampaigns.map(c =>
+              runRes.completedCampaignIds.includes(c.id)
+                ? { ...c, status: 'COMPLETED', lastBroadcastAt: new Date().toISOString() }
+                : c
+            ),
+            marketingSettings: {
+              ...data.marketingSettings,
+              lastAutoRunDate: todayKey
+            }
+          });
+        }
+      }
+    };
+
+    syncAndCheckDaily();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
+
   const navigateTo = useCallback((view: ViewType, filter: string | null = null) => {
     setGlobalFilter(filter);
     setActiveView(view);
@@ -131,6 +182,8 @@ const App: React.FC = () => {
         return <Brain data={data} updateData={updateData} />;
       case ViewType.ANALYZER:
         return <Forecasting data={data} />;
+      case ViewType.MARKETING:
+        return <MarketingAutomation data={data} updateData={updateData} />;
       default:
         return <Dashboard data={data} setActiveView={navigateTo} updateData={updateData} />;
     }
@@ -214,59 +267,6 @@ const App: React.FC = () => {
                                        <p className="text-xs text-slate-400">Balance: ₹{c.outstandingBalance.toLocaleString()}</p>
                                     </div>
                                  </div>
-                                 <ArrowRight size={18} className="text-slate-300 opacity-0 group-hover:opacity-100 transition-all" />
-                               </button>
-                             ))}
-                          </div>
-                        )}
-                        {commandResults.products.length > 0 && (
-                          <div className="space-y-1">
-                             <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-4 mb-2">Matching Inventory</p>
-                             {commandResults.products.map(p => (
-                               <button 
-                                 key={p.id} 
-                                 onClick={() => navigateTo(ViewType.INVENTORY, p.name)}
-                                 className="w-full flex items-center justify-between p-4 hover:bg-slate-50 rounded-2xl transition-all group"
-                               >
-                                 <div className="flex items-center gap-4">
-                                    <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-black"><Package size={20}/></div>
-                                    <div className="text-left">
-                                       <p className="font-bold text-slate-800 uppercase text-sm">{p.name}</p>
-                                       <p className="text-xs text-slate-400">Stock: {p.stock} | HSN: {p.hsn}</p>
-                                    </div>
-                                 </div>
-                                 <ArrowRight size={18} className="text-slate-300 opacity-0 group-hover:opacity-100 transition-all" />
-                               </button>
-                             ))}
-                          </div>
-                        )}
-                        {commandResults.customers.length === 0 && commandResults.products.length === 0 && (
-                          <div className="p-12 text-center text-slate-400 italic">No specific records found for "{cmdQuery}"</div>
-                        )}
-                     </div>
-                   )}
-                </div>
-                <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-between items-center text-[9px] font-black text-slate-400 uppercase tracking-widest">
-                   <span>Smart Vault Search Engine v2.0</span>
-                   <div className="flex items-center gap-3">
-                      <span>↑↓ to navigate</span>
-                      <span>↵ to select</span>
-                   </div>
-                </div>
-             </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-<div className="flex items-center gap-4">
-const CommandBtn = ({ icon, label, onClick }: { icon: React.ReactNode, label: string, onClick: () => void }) => (
-  <button onClick={onClick} className="flex items-center gap-3 p-4 hover:bg-slate-50 rounded-2xl border border-slate-100 transition-all text-left group">
-     <div className="p-2 bg-slate-100 rounded-xl text-slate-500 group-hover:bg-blue-600 group-hover:text-white transition-all">{icon}</div>
-     <span className="text-xs font-black text-slate-600 uppercase tracking-tight">{label}</span>
-  </button>
-                                   </div>
                                  <ArrowRight size={18} className="text-slate-300 opacity-0 group-hover:opacity-100 transition-all" />
                                </button>
                              ))}
