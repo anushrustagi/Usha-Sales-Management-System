@@ -8,8 +8,10 @@ import {
   SeasonTag
 } from '../types.ts';
 import {
+  buildDirectWhatsAppDedupKey,
   buildWaMeUrl,
   formatWhatsAppPhone,
+  getAllMarketableCustomers,
   getCustomerPurchaseSummary,
   getDueTodayMilestones,
   getSeasonalCampaignTargets,
@@ -108,12 +110,35 @@ const CAMPAIGN_VARIABLES = [
   '{{CompanyName}}'
 ];
 
+const DIRECT_PRESETS: Array<{ label: string; template: string }> = [
+  {
+    label: 'Thank You',
+    template:
+      'Hi {{CustomerName}}, thank you for shopping with {{CompanyName}}! Hope you are satisfied with your {{LastPurchasedItem}}. Reply anytime if you need help or support.'
+  },
+  {
+    label: 'Special Offer',
+    template:
+      'Namaste {{CustomerName}}! Special offer from {{CompanyName}} for our valued customers. Since you bought {{LastPurchasedItem}}, reply to get exclusive pricing on our latest stock!'
+  },
+  {
+    label: 'Repeat Order',
+    template:
+      'Hi {{CustomerName}}, it has been {{DaysSincePurchase}} days since your last purchase ({{LastPurchasedItem}}) from {{CompanyName}}. Need a refill or upgrade? Message us here!'
+  }
+];
+
 const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateData }) => {
-  const [activeTab, setActiveTab] = useState<'DUE_TODAY' | 'MILESTONES' | 'SEASONAL' | 'LOGS'>('DUE_TODAY');
+  const [activeTab, setActiveTab] = useState<'DUE_TODAY' | 'SALES_WHATSAPP' | 'MILESTONES' | 'SEASONAL' | 'LOGS'>('DUE_TODAY');
   const [serverStatus, setServerStatus] = useState<WhatsAppServerStatus | null>(null);
   const [isSendingKey, setIsSendingKey] = useState<string | null>(null);
   const [isRunningScheduler, setIsRunningScheduler] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [salesContactFilter, setSalesContactFilter] = useState<'ALL' | 'WALKIN' | 'CRM'>('ALL');
+  const [salesContactSearch, setSalesContactSearch] = useState('');
+  const [directTemplate, setDirectTemplate] = useState(DIRECT_PRESETS[0].template);
+  const [directCampaignTag, setDirectCampaignTag] = useState('Sales Follow-Up');
+  const [isBroadcastingDirect, setIsBroadcastingDirect] = useState(false);
 
   // Milestone editing & creation state
   const [editingMilestoneId, setEditingMilestoneId] = useState<string | null>(null);
@@ -170,7 +195,7 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
   });
 
   // Logs filter state
-  const [logFilterType, setLogFilterType] = useState<'ALL' | 'MILESTONE' | 'SEASONAL_CAMPAIGN'>('ALL');
+  const [logFilterType, setLogFilterType] = useState<'ALL' | 'MILESTONE' | 'SEASONAL_CAMPAIGN' | 'DIRECT_WHATSAPP'>('ALL');
   const [logSearch, setLogSearch] = useState('');
   const [timelineSearch, setTimelineSearch] = useState('');
 
@@ -243,10 +268,18 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
     defaultCountryCode
   ]);
 
+  const allMarketableCustomers = useMemo(() => {
+    return getAllMarketableCustomers(data.customers, data.invoices, defaultCountryCode);
+  }, [data.customers, data.invoices, defaultCountryCode]);
+
+  const walkInContactsCount = useMemo(() => {
+    return allMarketableCustomers.filter(c => c.source === 'WALKIN').length;
+  }, [allMarketableCustomers]);
+
   const customerTimelines = useMemo(() => {
     const q = timelineSearch.trim().toLowerCase();
-    return data.customers
-      .map(c => getCustomerPurchaseSummary(c, data.invoices, data.products))
+    return allMarketableCustomers
+      .map(c => getCustomerPurchaseSummary(c, data.invoices, data.products, new Date(), defaultCountryCode))
       .filter(s => {
         if (!q) return true;
         return (
@@ -261,7 +294,76 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
         if (!b.lastPurchaseDate) return -1;
         return new Date(b.lastPurchaseDate).getTime() - new Date(a.lastPurchaseDate).getTime();
       });
-  }, [data.customers, data.invoices, data.products, timelineSearch]);
+  }, [allMarketableCustomers, data.invoices, data.products, timelineSearch, defaultCountryCode]);
+
+  const salesWhatsAppList = useMemo(() => {
+    const q = salesContactSearch.trim().toLowerCase();
+    const todayKey = toLocalDateKey(new Date());
+    const tagSlug = (directCampaignTag.trim() || 'general').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const sentKeys = new Set(
+      data.marketingLogs.filter(l => l.status === 'SENT').map(l => l.dedupKey)
+    );
+
+    return allMarketableCustomers
+      .filter(c => Boolean(c.formattedPhone && c.formattedPhone.length >= 10))
+      .filter(c => {
+        if (salesContactFilter === 'WALKIN') return c.source === 'WALKIN';
+        if (salesContactFilter === 'CRM') return c.source === 'CRM';
+        return true;
+      })
+      .map(c => {
+        const summary = getCustomerPurchaseSummary(c, data.invoices, data.products, new Date(), defaultCountryCode);
+        const renderedMessage = renderMarketingTemplate(directTemplate, {
+          customerName: c.name,
+          lastPurchasedItem: summary.lastPurchasedItem,
+          daysSincePurchase: summary.daysSincePurchase,
+          monthsSincePurchase: summary.monthsSincePurchase,
+          companyName: data.companyProfile.name
+        });
+        const dedupKey = buildDirectWhatsAppDedupKey(tagSlug, c.id, todayKey);
+        const waMeUrl = buildWaMeUrl(c.phone, renderedMessage, defaultCountryCode);
+        const lastLog = data.marketingLogs
+          .filter(l => l.customerId === c.id && l.status === 'SENT')
+          .sort((a, b) => new Date(b.sentAt).getTime() - new Date(a.sentAt).getTime())[0];
+
+        return {
+          customer: c,
+          summary,
+          formattedPhone: c.formattedPhone || formatWhatsAppPhone(c.phone, defaultCountryCode),
+          renderedMessage,
+          waMeUrl,
+          dedupKey,
+          sentTodayWithTag: sentKeys.has(dedupKey),
+          lastLog
+        };
+      })
+      .filter(item => {
+        if (!q) return true;
+        return (
+          item.customer.name.toLowerCase().includes(q) ||
+          item.customer.phone.includes(q) ||
+          (item.customer.area || '').toLowerCase().includes(q) ||
+          item.summary.lastPurchasedItem.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (!a.summary.lastPurchaseDate && !b.summary.lastPurchaseDate) return 0;
+        if (!a.summary.lastPurchaseDate) return 1;
+        if (!b.summary.lastPurchaseDate) return -1;
+        return new Date(b.summary.lastPurchaseDate).getTime() - new Date(a.summary.lastPurchaseDate).getTime();
+      });
+  }, [
+    allMarketableCustomers,
+    salesContactFilter,
+    salesContactSearch,
+    directTemplate,
+    directCampaignTag,
+    data.invoices,
+    data.products,
+    data.marketingLogs,
+    data.companyProfile.name,
+    defaultCountryCode
+  ]);
 
   const sentTodayCount = useMemo(() => {
     const todayKey = toLocalDateKey(new Date());
@@ -430,7 +532,7 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
     customerId: string;
     customerName: string;
     customerPhone: string;
-    type: 'MILESTONE' | 'SEASONAL_CAMPAIGN';
+    type: 'MILESTONE' | 'SEASONAL_CAMPAIGN' | 'DIRECT_WHATSAPP';
     refId: string;
     refName: string;
     message: string;
@@ -473,7 +575,7 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
     customerName: string;
     customerPhone: string;
     formattedPhone: string;
-    type: 'MILESTONE' | 'SEASONAL_CAMPAIGN';
+    type: 'MILESTONE' | 'SEASONAL_CAMPAIGN' | 'DIRECT_WHATSAPP';
     refId: string;
     refName: string;
     message: string;
@@ -883,42 +985,46 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
 
         <div className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm flex items-center justify-between">
           <div>
+            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Sales WhatsApp Contacts</p>
+            <p className="text-3xl font-black text-emerald-600 mt-2 tabular-nums">
+              {allMarketableCustomers.filter(c => Boolean(c.formattedPhone && c.formattedPhone.length >= 10)).length}
+            </p>
+            <p className="text-[10px] font-bold text-slate-400 mt-1">
+              {walkInContactsCount} normal (walk-in) from Sales
+            </p>
+          </div>
+          <div className="p-4 bg-emerald-50 text-emerald-600 rounded-2xl">
+            <MessageCircle size={24} />
+          </div>
+        </div>
+
+        <div className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm flex items-center justify-between">
+          <div>
             <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Active Milestones</p>
             <p className="text-3xl font-black text-slate-900 mt-2 tabular-nums">
               {data.followUpMilestones.filter(m => m.enabled).length} / {data.followUpMilestones.length}
             </p>
             <p className="text-[10px] font-bold text-slate-400 mt-1">Drip rules enabled</p>
           </div>
-          <div className="p-4 bg-emerald-50 text-emerald-600 rounded-2xl">
+          <div className="p-4 bg-slate-100 text-slate-700 rounded-2xl">
             <Clock size={24} />
           </div>
         </div>
 
         <div className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm flex items-center justify-between">
           <div>
-            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Seasonal Campaigns</p>
-            <p className="text-3xl font-black text-slate-900 mt-2 tabular-nums">{data.seasonalCampaigns.length}</p>
-            <p className="text-[10px] font-bold text-slate-400 mt-1">
-              {data.seasonalCampaigns.filter(c => c.status === 'SCHEDULED').length} scheduled
-            </p>
-          </div>
-          <div className="p-4 bg-amber-50 text-amber-600 rounded-2xl">
-            <Sparkles size={24} />
-          </div>
-        </div>
-
-        <div className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
             <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Sent Today / Total</p>
-            <p className="text-3xl font-black text-emerald-600 mt-2 tabular-nums">
+            <p className="text-3xl font-black text-slate-900 mt-2 tabular-nums">
               {sentTodayCount}{' '}
               <span className="text-base text-slate-400 font-bold">
                 / {data.marketingLogs.filter(l => l.status === 'SENT').length}
               </span>
             </p>
-            <p className="text-[10px] font-bold text-slate-400 mt-1">Deduplicated history</p>
+            <p className="text-[10px] font-bold text-slate-400 mt-1">
+              {data.seasonalCampaigns.length} seasonal campaigns
+            </p>
           </div>
-          <div className="p-4 bg-slate-100 text-slate-700 rounded-2xl">
+          <div className="p-4 bg-amber-50 text-amber-600 rounded-2xl">
             <CheckCheck size={24} />
           </div>
         </div>
@@ -937,6 +1043,21 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
           {dueTodayQueue.length > 0 && (
             <span className="px-2 py-0.5 rounded-full bg-blue-500 text-white text-[9px] font-black">
               {dueTodayQueue.length}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => setActiveTab('SALES_WHATSAPP')}
+          className={`px-6 py-3 rounded-2xl text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-2 ${
+            activeTab === 'SALES_WHATSAPP' ? 'bg-slate-900 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <MessageCircle size={16} />
+          Sales Contacts
+          {walkInContactsCount > 0 && (
+            <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-white text-[9px] font-black">
+              {walkInContactsCount}
             </span>
           )}
         </button>
@@ -1017,6 +1138,15 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
                           {item.milestone.name} ({item.milestone.intervalDays}d)
                         </span>
                         <span className="text-sm font-black text-slate-900 uppercase">{item.customer.name}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-widest ${
+                            item.customer.source === 'WALKIN'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {item.customer.source === 'WALKIN' ? 'Walk-in' : 'CRM'}
+                        </span>
                         <span className="text-xs font-bold text-slate-400">{item.customer.phone}</span>
                       </div>
 
@@ -1145,7 +1275,20 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
 
                       return (
                         <tr key={summary.customer.id} className="hover:bg-slate-50/50">
-                          <td className="px-8 py-4 font-black text-slate-800 uppercase">{summary.customer.name}</td>
+                          <td className="px-8 py-4">
+                            <div className="flex items-center gap-2">
+                              <span className="font-black text-slate-800 uppercase">{summary.customer.name}</span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[8px] font-black uppercase tracking-widest ${
+                                  summary.customer.source === 'WALKIN'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {summary.customer.source === 'WALKIN' ? 'Walk-in' : 'CRM'}
+                              </span>
+                            </div>
+                          </td>
                           <td className="px-6 py-4 font-bold text-slate-500">{summary.customer.phone || '—'}</td>
                           <td className="px-6 py-4 font-bold text-slate-700">
                             {summary.lastPurchaseDate
@@ -1159,25 +1302,338 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
                             {summary.daysSincePurchase !== null ? `${summary.daysSincePurchase}d` : '—'}
                           </td>
                           <td className="px-8 py-4 text-right">
-                            {nextMilestone ? (
-                              <span
-                                className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider ${
-                                  daysUntilNext === 0
-                                    ? 'bg-blue-600 text-white'
-                                    : 'bg-slate-100 text-slate-600'
-                                }`}
-                              >
-                                {daysUntilNext === 0
-                                  ? `Due Today (${nextMilestone.name})`
-                                  : `In ${daysUntilNext}d (${nextMilestone.intervalDays}d)`}
-                              </span>
-                            ) : (
-                              <span className="text-[10px] font-bold text-slate-400">—</span>
-                            )}
+                            <div className="flex items-center justify-end gap-2">
+                              {nextMilestone ? (
+                                <span
+                                  className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                                    daysUntilNext === 0
+                                      ? 'bg-blue-600 text-white'
+                                      : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {daysUntilNext === 0
+                                    ? `Due Today (${nextMilestone.name})`
+                                    : `In ${daysUntilNext}d (${nextMilestone.intervalDays}d)`}
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-bold text-slate-400">—</span>
+                              )}
+                              {summary.customer.formattedPhone && summary.customer.formattedPhone.length >= 10 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSalesContactSearch(summary.customer.phone);
+                                    setSalesContactFilter('ALL');
+                                    setActiveTab('SALES_WHATSAPP');
+                                  }}
+                                  className="p-2 rounded-xl bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white transition-all"
+                                  title="Open WhatsApp message composer for this customer"
+                                >
+                                  <MessageCircle size={14} />
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
                     })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: SALES WHATSAPP CONTACTS (NORMAL / WALK-IN & CRM) */}
+      {activeTab === 'SALES_WHATSAPP' && (
+        <div className="space-y-6">
+          {/* Quick Direct WhatsApp Message Composer */}
+          <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm p-8 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-black text-slate-900 uppercase tracking-tight">
+                  Direct WhatsApp for Sales Customers
+                </h2>
+                <p className="text-xs font-medium text-slate-500 mt-1">
+                  All normal (walk-in) and CRM customers whose phone number was entered in Sales are listed automatically.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {DIRECT_PRESETS.map(preset => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => {
+                      setDirectTemplate(preset.template);
+                      setDirectCampaignTag(preset.label);
+                    }}
+                    className={`px-3.5 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest border transition-all ${
+                      directCampaignTag === preset.label
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-blue-400'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <div className="space-y-2 lg:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                    WhatsApp Message Template
+                  </label>
+                  <div className="flex flex-wrap gap-1">
+                    {MILESTONE_VARIABLES.map(v => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setDirectTemplate(prev => `${prev} ${v}`.trim())}
+                        className="px-2 py-0.5 rounded-lg bg-blue-50 text-blue-700 text-[10px] font-bold hover:bg-blue-100"
+                      >
+                        + {v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <textarea
+                  rows={3}
+                  value={directTemplate}
+                  onChange={e => setDirectTemplate(e.target.value)}
+                  placeholder="Write your WhatsApp message..."
+                  className="w-full border-2 border-slate-200 rounded-2xl p-4 text-xs font-medium text-slate-800 outline-none focus:border-emerald-500 bg-slate-50"
+                />
+              </div>
+
+              <div className="space-y-3 flex flex-col justify-between">
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                    Message Label (for Log & Anti-Duplicate)
+                  </label>
+                  <input
+                    type="text"
+                    value={directCampaignTag}
+                    onChange={e => setDirectCampaignTag(e.target.value)}
+                    placeholder="e.g., Sales Follow-Up"
+                    className="w-full border-2 border-slate-200 rounded-2xl px-4 py-3 text-xs font-bold bg-slate-50 outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                {serverStatus?.configured && (
+                  <button
+                    type="button"
+                    disabled={isBroadcastingDirect || salesWhatsAppList.filter(i => !i.sentTodayWithTag).length === 0}
+                    onClick={async () => {
+                      const pending = salesWhatsAppList.filter(i => !i.sentTodayWithTag);
+                      if (pending.length === 0) {
+                        showToast('error', 'All visible contacts already received this message today.');
+                        return;
+                      }
+                      setIsBroadcastingDirect(true);
+                      const newLogs: MarketingLogEntry[] = [];
+                      let sent = 0;
+                      let failed = 0;
+                      for (const item of pending) {
+                        const res = await sendWhatsAppCloudMessage({
+                          to: item.formattedPhone,
+                          message: item.renderedMessage
+                        });
+                        newLogs.push({
+                          id: Math.random().toString(36).slice(2, 11),
+                          dedupKey: item.dedupKey,
+                          customerId: item.customer.id,
+                          customerName: item.customer.name,
+                          customerPhone: item.customer.phone,
+                          type: 'DIRECT_WHATSAPP',
+                          refId: directCampaignTag.trim() || 'direct',
+                          refName: directCampaignTag.trim() || 'Sales Follow-Up',
+                          channel: 'WHATSAPP_CLOUD_API',
+                          status: res.ok ? 'SENT' : 'FAILED',
+                          messagePreview: item.renderedMessage,
+                          sentAt: new Date().toISOString(),
+                          errorMessage: res.error
+                        });
+                        if (res.ok) sent++;
+                        else failed++;
+                      }
+                      updateData({ marketingLogs: [...data.marketingLogs, ...newLogs] });
+                      setIsBroadcastingDirect(false);
+                      if (sent > 0) {
+                        showToast('success', `Direct broadcast done: ${sent} sent, ${failed} failed.`);
+                      } else {
+                        showToast('error', newLogs[0]?.errorMessage || 'Cloud API broadcast failed.');
+                      }
+                    }}
+                    className="w-full py-3.5 bg-slate-900 hover:bg-emerald-600 text-white rounded-2xl font-black text-[10px] uppercase tracking-widest flex items-center justify-center gap-2 shadow-lg transition-all disabled:opacity-50"
+                  >
+                    {isBroadcastingDirect ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
+                    Send All Pending ({salesWhatsAppList.filter(i => !i.sentTodayWithTag).length}) via Cloud API
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Filter & Contact List */}
+          <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden">
+            <div className="p-6 border-b border-slate-100 bg-slate-50/50 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap bg-white p-1 rounded-xl border border-slate-200">
+                {(
+                  [
+                    { id: 'ALL', label: 'All Contacts' },
+                    { id: 'WALKIN', label: `Normal / Walk-in (${walkInContactsCount})` },
+                    { id: 'CRM', label: 'CRM Customers' }
+                  ] as const
+                ).map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSalesContactFilter(opt.id)}
+                    className={`px-4 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition-all ${
+                      salesContactFilter === opt.id ? 'bg-slate-900 text-white' : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <input
+                type="text"
+                value={salesContactSearch}
+                onChange={e => setSalesContactSearch(e.target.value)}
+                placeholder="Search name, phone, area, or item..."
+                className="border-2 border-slate-200 rounded-2xl px-4 py-2.5 text-xs font-bold bg-white outline-none focus:border-emerald-500 w-72"
+              />
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b">
+                  <tr>
+                    <th className="px-8 py-4">Customer</th>
+                    <th className="px-6 py-4">Phone</th>
+                    <th className="px-6 py-4">Last Sale & Item</th>
+                    <th className="px-6 py-4 text-right">Orders / Spent</th>
+                    <th className="px-6 py-4">Status</th>
+                    <th className="px-8 py-4 text-right">WhatsApp Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-50 text-xs">
+                  {salesWhatsAppList.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-8 py-14 text-center text-slate-400 font-bold">
+                        No sales customers with valid contact numbers found yet. Enter a customer mobile number in Sales to see them here automatically.
+                      </td>
+                    </tr>
+                  ) : (
+                    salesWhatsAppList.map(item => (
+                      <tr key={item.customer.id} className="hover:bg-slate-50/50">
+                        <td className="px-8 py-4">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-black text-slate-900 uppercase">{item.customer.name}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[8px] font-black uppercase tracking-widest ${
+                                item.customer.source === 'WALKIN'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {item.customer.source === 'WALKIN' ? 'Walk-in' : 'CRM'}
+                            </span>
+                          </div>
+                          {item.customer.area && (
+                            <div className="text-[10px] font-bold text-slate-400 mt-0.5 uppercase">{item.customer.area}</div>
+                          )}
+                        </td>
+                        <td className="px-6 py-4 font-bold text-slate-600 whitespace-nowrap">{item.customer.phone}</td>
+                        <td className="px-6 py-4">
+                          <div className="font-bold text-slate-800 uppercase">
+                            {item.summary.lastPurchaseDate ? item.summary.lastPurchasedItem : 'No sales yet'}
+                          </div>
+                          {item.summary.lastPurchaseDate && (
+                            <div className="text-[10px] font-bold text-slate-400 mt-0.5">
+                              {new Date(item.summary.lastPurchaseDate).toLocaleDateString()} ({item.summary.daysSincePurchase}d ago)
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-6 py-4 text-right whitespace-nowrap">
+                          <div className="font-black text-slate-800 tabular-nums">{item.customer.totalOrders || 0} bill(s)</div>
+                          <div className="text-[10px] font-bold text-slate-400 tabular-nums">
+                            ₹{(item.customer.totalSpent || 0).toLocaleString()}
+                          </div>
+                        </td>
+                        <td className="px-6 py-4">
+                          {item.sentTodayWithTag ? (
+                            <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-black uppercase tracking-widest">
+                              Sent Today
+                            </span>
+                          ) : item.lastLog ? (
+                            <span className="text-[10px] font-bold text-slate-400">
+                              Last: {new Date(item.lastLog.sentAt).toLocaleDateString()}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-bold text-slate-400">Not contacted</span>
+                          )}
+                        </td>
+                        <td className="px-8 py-4">
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleManualWaMeSend({
+                                  dedupKey: item.dedupKey,
+                                  customerId: item.customer.id,
+                                  customerName: item.customer.name,
+                                  customerPhone: item.customer.phone,
+                                  type: 'DIRECT_WHATSAPP',
+                                  refId: directCampaignTag.trim() || 'direct',
+                                  refName: directCampaignTag.trim() || 'Sales Follow-Up',
+                                  message: item.renderedMessage,
+                                  waMeUrl: item.waMeUrl
+                                })
+                              }
+                              className="px-4 py-2.5 bg-emerald-600 text-white rounded-xl font-black text-[10px] uppercase tracking-widest flex items-center gap-1.5 shadow hover:bg-emerald-700 transition-all whitespace-nowrap"
+                            >
+                              <MessageCircle size={13} />
+                              WhatsApp
+                              <ExternalLink size={11} />
+                            </button>
+
+                            {serverStatus?.configured && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCloudApiSend({
+                                    dedupKey: item.dedupKey,
+                                    customerId: item.customer.id,
+                                    customerName: item.customer.name,
+                                    customerPhone: item.customer.phone,
+                                    formattedPhone: item.formattedPhone,
+                                    type: 'DIRECT_WHATSAPP',
+                                    refId: directCampaignTag.trim() || 'direct',
+                                    refName: directCampaignTag.trim() || 'Sales Follow-Up',
+                                    message: item.renderedMessage
+                                  })
+                                }
+                                disabled={isSendingKey === item.dedupKey}
+                                className="px-3.5 py-2.5 bg-slate-900 text-white rounded-xl font-black text-[10px] uppercase tracking-widest flex items-center gap-1.5 shadow hover:bg-blue-600 transition-all disabled:opacity-50"
+                              >
+                                {isSendingKey === item.dedupKey ? (
+                                  <Loader2 size={13} className="animate-spin" />
+                                ) : (
+                                  <Send size={13} />
+                                )}
+                                API
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))
                   )}
                 </tbody>
               </table>
@@ -1671,6 +2127,15 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
                               <span className="text-sm font-black text-slate-900 uppercase">
                                 {target.customer.name}
                               </span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[8px] font-black uppercase tracking-widest ${
+                                  target.customer.source === 'WALKIN'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {target.customer.source === 'WALKIN' ? 'Walk-in' : 'CRM'}
+                              </span>
                               <span className="text-xs font-bold text-slate-400">{target.customer.phone}</span>
                               {target.alreadySent && (
                                 <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-black uppercase tracking-widest">
@@ -1880,7 +2345,7 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <div className="flex bg-white p-1 rounded-xl border border-slate-200">
-                  {(['ALL', 'MILESTONE', 'SEASONAL_CAMPAIGN'] as const).map(f => (
+                  {(['ALL', 'MILESTONE', 'SEASONAL_CAMPAIGN', 'DIRECT_WHATSAPP'] as const).map(f => (
                     <button
                       key={f}
                       onClick={() => setLogFilterType(f)}
@@ -1888,7 +2353,13 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
                         logFilterType === f ? 'bg-slate-900 text-white' : 'text-slate-500'
                       }`}
                     >
-                      {f === 'ALL' ? 'All' : f === 'MILESTONE' ? 'Milestones' : 'Seasonal'}
+                      {f === 'ALL'
+                        ? 'All'
+                        : f === 'MILESTONE'
+                        ? 'Milestones'
+                        : f === 'SEASONAL_CAMPAIGN'
+                        ? 'Seasonal'
+                        : 'Direct'}
                     </button>
                   ))}
                 </div>
@@ -1937,10 +2408,16 @@ const MarketingAutomation: React.FC<MarketingAutomationProps> = ({ data, updateD
                             className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest ${
                               log.type === 'MILESTONE'
                                 ? 'bg-blue-50 text-blue-700'
+                                : log.type === 'DIRECT_WHATSAPP'
+                                ? 'bg-emerald-50 text-emerald-700'
                                 : 'bg-amber-50 text-amber-700'
                             }`}
                           >
-                            {log.type === 'MILESTONE' ? 'Drip' : 'Seasonal'}
+                            {log.type === 'MILESTONE'
+                              ? 'Drip'
+                              : log.type === 'DIRECT_WHATSAPP'
+                              ? 'Direct'
+                              : 'Seasonal'}
                           </span>
                         </td>
                         <td className="px-6 py-4 font-bold text-slate-700">{log.refName}</td>

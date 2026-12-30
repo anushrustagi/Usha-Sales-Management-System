@@ -1,7 +1,18 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { AppData, CompanyProfile } from '../types';
-import { Save, Building2, MapPin, Phone, Mail, FileText, Landmark, Trash2, ShieldCheck, CheckCircle2, Percent, Download, Upload, AlertTriangle, ListFilter, Plus, Tag, Database, Activity, HardDrive, Image as ImageIcon, Camera, X, ShieldEllipsis, ShieldAlert, AlertCircle, BrainCircuit, Eye, EyeOff, Receipt } from 'lucide-react';
+import {
+  LocalBackupEntry,
+  AutoBackupSettings,
+  getLocalBackups,
+  saveLocalBackup,
+  deleteLocalBackup,
+  sanitizeData,
+  isValidBackupPayload,
+  getAutoBackupSettings,
+  saveAutoBackupSettings
+} from '../db';
+import { Save, Building2, MapPin, Phone, Mail, FileText, Landmark, Trash2, ShieldCheck, CheckCircle2, Percent, Download, Upload, AlertTriangle, ListFilter, Plus, Tag, Database, Activity, HardDrive, Image as ImageIcon, Camera, X, ShieldEllipsis, ShieldAlert, AlertCircle, BrainCircuit, Eye, EyeOff, Receipt, RotateCcw, Clock } from 'lucide-react';
 
 interface SettingsProps {
   data: AppData;
@@ -13,17 +24,31 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
   const [categories, setCategories] = useState<string[]>(data.productCategories);
   const [newCat, setNewCat] = useState('');
   const [showSuccess, setShowSuccess] = useState(false);
+  const [toastMsg, setToastMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
   const [showResetModal, setShowResetModal] = useState(false);
   const [storageUsed, setStorageUsed] = useState('0 KB');
   const [showApiKey, setShowApiKey] = useState(false);
+  const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
+  const [autoBackupSettings, setAutoBackupSettings] = useState<AutoBackupSettings>(() => getAutoBackupSettings());
+  const [backupLabel, setBackupLabel] = useState('');
+  const [pendingRestore, setPendingRestore] = useState<{ label: string; createdAt?: string; origin?: string; data: AppData } | null>(null);
+  const [pendingDeleteBackup, setPendingDeleteBackup] = useState<LocalBackupEntry | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const localBackupFileRef = useRef<HTMLInputElement>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
+
+  const showToast = (text: string, tone: 'success' | 'error' = 'success') => {
+    setToastMsg({ text, tone });
+    setTimeout(() => setToastMsg(null), 3500);
+  };
 
   useEffect(() => {
     setProfile(data.companyProfile);
     setCategories(data.productCategories);
     const size = new Blob([JSON.stringify(data)]).size;
     setStorageUsed((size / 1024).toFixed(2) + ' KB');
+    setLocalBackups(getLocalBackups());
+    setAutoBackupSettings(getAutoBackupSettings());
   }, [data]);
 
   const handleSaveAll = () => {
@@ -45,44 +70,123 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
     reader.readAsDataURL(file);
   };
 
-  const handleExportData = () => {
-    // Add a signature to the backup for secure identification
+  const downloadBackupJson = (payload: AppData, filenamePrefix = 'USHA_VAULT_BACKUP') => {
     const backupObj = {
-      ...data,
+      ...payload,
       backupMeta: {
         timestamp: new Date().toISOString(),
         signature: 'USHA_SECURE_VAULT_V1',
-        origin: profile.name
+        origin: payload.companyProfile?.name || profile.name
       }
     };
     const dataStr = JSON.stringify(backupObj, null, 2);
-    const dataUri = 'data:application/json;charset=utf-8,'+ encodeURIComponent(dataStr);
-    const exportFileDefaultName = `USHA_VAULT_BACKUP_${new Date().toISOString().split('T')[0]}.json`;
+    const blob = new Blob([dataStr], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
     const linkElement = document.createElement('a');
-    linkElement.setAttribute('href', dataUri);
-    linkElement.setAttribute('download', exportFileDefaultName);
+    linkElement.setAttribute('href', url);
+    linkElement.setAttribute('download', `${filenamePrefix}_${new Date().toISOString().split('T')[0]}.json`);
     linkElement.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportData = () => {
+    downloadBackupJson(data, 'USHA_VAULT_BACKUP');
+    showToast('Backup JSON snapshot downloaded');
+  };
+
+  const handleSaveLocalBackup = () => {
+    const res = saveLocalBackup(data, backupLabel, 'MANUAL');
+    if (res.ok && res.backups) {
+      setLocalBackups(res.backups);
+      setBackupLabel('');
+      showToast('Local backup saved successfully');
+    } else {
+      showToast(res.error || 'Failed to save local backup', 'error');
+    }
+  };
+
+  const parseBackupFile = (raw: string): { ok: boolean; data?: AppData; origin?: string; timestamp?: string; error?: string } => {
+    try {
+      const json = JSON.parse(raw);
+      const hasValidSignature = json?.backupMeta?.signature === 'USHA_SECURE_VAULT_V1';
+      const { backupMeta, ...candidate } = json || {};
+      if (!hasValidSignature && !isValidBackupPayload(candidate)) {
+        return { ok: false, error: 'Invalid backup file. Please upload a valid business JSON backup.' };
+      }
+      const cleanData = sanitizeData(candidate);
+      return {
+        ok: true,
+        data: cleanData,
+        origin: backupMeta?.origin || cleanData.companyProfile?.name,
+        timestamp: backupMeta?.timestamp
+      };
+    } catch {
+      return { ok: false, error: 'Format error: Corrupted or invalid JSON file.' };
+    }
   };
 
   const handleImportData = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    event.target.value = '';
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (e) => {
-      try {
-        const json = JSON.parse(e.target?.result as string);
-        if (json.backupMeta && json.backupMeta.signature === 'USHA_SECURE_VAULT_V1') {
-          if (confirm(`Authorize Master Restoration: This backup was created by ${json.backupMeta.origin} on ${new Date(json.backupMeta.timestamp).toLocaleString()}. It will OVERWRITE your current vault. Proceed?`)) {
-            const { backupMeta, ...cleanData } = json;
-            updateData(cleanData);
-            window.location.reload();
-          }
-        } else {
-          alert("Unauthorized Backup: This file does not contain a valid Usha Secure Vault signature.");
-        }
-      } catch (err) { alert("Format Error: Corrupted or invalid backup file."); }
+      const parsed = parseBackupFile(String(e.target?.result || ''));
+      if (!parsed.ok || !parsed.data) {
+        showToast(parsed.error || 'Invalid backup file.', 'error');
+        return;
+      }
+      setPendingRestore({
+        label: file.name,
+        createdAt: parsed.timestamp,
+        origin: parsed.origin,
+        data: parsed.data
+      });
     };
     reader.readAsText(file);
+  };
+
+  const handleAddBackupFileToLocal = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const parsed = parseBackupFile(String(e.target?.result || ''));
+      if (!parsed.ok || !parsed.data) {
+        showToast(parsed.error || 'Invalid backup file.', 'error');
+        return;
+      }
+      const baseName = file.name.replace(/\.json$/i, '');
+      const res = saveLocalBackup(parsed.data, baseName, 'IMPORTED');
+      if (res.ok && res.backups) {
+        setLocalBackups(res.backups);
+        showToast(`Added "${baseName}" to Local Backups`);
+      } else {
+        showToast(res.error || 'Could not save uploaded backup locally', 'error');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const confirmRestoreBackup = () => {
+    if (!pendingRestore) return;
+    // Save an automatic safety snapshot of current data before overwriting
+    const safety = saveLocalBackup(data, `Before Restore (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`, 'AUTO_SAFETY');
+    if (safety.ok && safety.backups) {
+      setLocalBackups(safety.backups);
+    }
+    const sanitized = sanitizeData(JSON.parse(JSON.stringify(pendingRestore.data)));
+    updateData(sanitized);
+    setPendingRestore(null);
+    showToast('Backup restored successfully');
+  };
+
+  const confirmDeleteLocalBackup = () => {
+    if (!pendingDeleteBackup) return;
+    setLocalBackups(deleteLocalBackup(pendingDeleteBackup.id));
+    setPendingDeleteBackup(null);
+    showToast('Local backup removed');
   };
 
   const executeSystemWipe = () => {
@@ -92,10 +196,11 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 pb-20 animate-in fade-in duration-500">
-      {showSuccess && (
+      {(showSuccess || toastMsg) && (
         <div className="fixed top-20 right-6 z-50 animate-in slide-in-from-right-10 fade-in duration-300">
-          <div className="bg-emerald-600 text-white px-6 py-3 rounded-xl shadow-2xl flex items-center gap-3 font-bold border border-emerald-500/20">
-            <CheckCircle2 size={20} /> Settings Synchronized
+          <div className={`${toastMsg?.tone === 'error' ? 'bg-rose-600 border-rose-500/20' : 'bg-emerald-600 border-emerald-500/20'} text-white px-6 py-3 rounded-xl shadow-2xl flex items-center gap-3 font-bold border`}>
+            {toastMsg?.tone === 'error' ? <AlertCircle size={20} /> : <CheckCircle2 size={20} />}
+            <span>{toastMsg ? toastMsg.text : 'Settings Synchronized'}</span>
           </div>
         </div>
       )}
@@ -231,25 +336,169 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
       <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden">
         <div className="p-8 border-b border-slate-100 bg-slate-50/50 flex items-center gap-4">
           <div className="p-3 bg-indigo-100 text-indigo-600 rounded-2xl"><Download size={22} /></div>
-          <div><h3 className="font-black text-slate-800 uppercase tracking-wider text-xs">Offline Disaster Recovery</h3><p className="text-[9px] text-slate-400 uppercase font-bold mt-1 tracking-widest">Portability & Manual Backups</p></div>
+          <div><h3 className="font-black text-slate-800 uppercase tracking-wider text-xs">Local Backup &amp; Recovery</h3><p className="text-[9px] text-slate-400 uppercase font-bold mt-1 tracking-widest">Save Local Restore Points, Export &amp; Import Backups</p></div>
         </div>
-        <div className="p-10 grid grid-cols-1 md:grid-cols-2 gap-10">
-          <div className="p-8 rounded-3xl border-2 border-dashed border-slate-100 bg-slate-50/30 space-y-6">
-            <div className="flex items-center gap-4 mb-2">
-               <ShieldCheck className="text-indigo-600" size={24} />
-               <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">1. Secure Export</h4>
+        <div className="p-10 space-y-8">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+            <div className="p-8 rounded-3xl border-2 border-dashed border-slate-100 bg-slate-50/30 space-y-6">
+              <div className="flex items-center gap-4 mb-2">
+                 <ShieldCheck className="text-indigo-600" size={24} />
+                 <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">1. Export JSON Backup</h4>
+              </div>
+              <p className="text-xs text-slate-500 font-bold leading-relaxed">Download your entire business ledger as a JSON file to keep safely on your device.</p>
+              <button onClick={handleExportData} className="w-full py-4 bg-indigo-600 text-white font-black text-[10px] rounded-2xl hover:bg-indigo-700 transition-all uppercase tracking-[0.2em] flex items-center justify-center gap-3 shadow-xl shadow-indigo-100"><Download size={18} /> Create Snapshot</button>
             </div>
-            <p className="text-xs text-slate-500 font-bold leading-relaxed">Package entire business ledger into an encrypted JSON file with a secure Usha signature.</p>
-            <button onClick={handleExportData} className="w-full py-4 bg-indigo-600 text-white font-black text-[10px] rounded-2xl hover:bg-indigo-700 transition-all uppercase tracking-[0.2em] flex items-center justify-center gap-3 shadow-xl shadow-indigo-100"><Download size={18} /> Create Snapshot</button>
+            <div className="p-8 rounded-3xl border-2 border-dashed border-slate-100 bg-slate-50/30 space-y-6">
+              <div className="flex items-center gap-4 mb-2">
+                 <Database className="text-emerald-600" size={24} />
+                 <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">2. Restore From File</h4>
+              </div>
+              <p className="text-xs text-slate-500 font-bold leading-relaxed">Restore directly from a previously exported or local JSON backup file. A safety backup is created automatically.</p>
+              <input type="file" ref={fileInputRef} onChange={handleImportData} accept=".json" className="hidden" />
+              <button onClick={() => fileInputRef.current?.click()} className="w-full py-4 bg-emerald-600 text-white font-black text-[10px] rounded-2xl hover:bg-emerald-700 transition-all uppercase tracking-[0.2em] flex items-center justify-center gap-3 shadow-xl shadow-emerald-100"><Upload size={18} /> Import Snapshot</button>
+            </div>
           </div>
-          <div className="p-8 rounded-3xl border-2 border-dashed border-slate-100 bg-slate-50/30 space-y-6">
-            <div className="flex items-center gap-4 mb-2">
-               <Database className="text-emerald-600" size={24} />
-               <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">2. Master Restore</h4>
+
+          {/* Saved Local Backups Vault */}
+          <div className="p-8 rounded-3xl border border-slate-200 bg-slate-50/40 space-y-6">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <HardDrive className="text-slate-700" size={20} />
+                <div>
+                  <h4 className="text-[10px] font-black text-slate-700 uppercase tracking-[0.2em]">Saved Local Backups ({localBackups.length})</h4>
+                  <p className="text-[10px] text-slate-400 font-bold">Store restore points directly in this browser or add a local `.json` backup file.</p>
+                </div>
+              </div>
+              <div>
+                <input type="file" ref={localBackupFileRef} onChange={handleAddBackupFileToLocal} accept=".json" className="hidden" />
+                <button
+                  onClick={() => localBackupFileRef.current?.click()}
+                  className="px-4 py-2.5 bg-white border border-slate-200 text-slate-700 font-black text-[10px] rounded-xl hover:bg-slate-100 transition-all uppercase tracking-widest flex items-center gap-2"
+                >
+                  <Upload size={14} /> Add Backup File
+                </button>
+              </div>
             </div>
-            <p className="text-xs text-slate-500 font-bold leading-relaxed">Restore your vault using a previously exported snapshot. Only valid Usha signatures are accepted.</p>
-            <input type="file" ref={fileInputRef} onChange={handleImportData} accept=".json" className="hidden" />
-            <button onClick={() => fileInputRef.current?.click()} className="w-full py-4 bg-emerald-600 text-white font-black text-[10px] rounded-2xl hover:bg-emerald-700 transition-all uppercase tracking-[0.2em] flex items-center justify-center gap-3 shadow-xl shadow-emerald-100"><Upload size={18} /> Import Snapshot</button>
+
+            <div className="p-4 rounded-2xl bg-white border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <p className="text-[10px] font-black text-slate-700 uppercase tracking-[0.2em]">Automatic Daily Local Backup</p>
+                <p className="text-[10px] font-bold text-slate-400">
+                  {autoBackupSettings.enabled
+                    ? `Enabled • Last saved: ${autoBackupSettings.lastRunDate || 'Scheduled on next activity'}`
+                    : 'Paused • Enable to automatically save one backup per day'}
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <select
+                  value={autoBackupSettings.maxDailyBackups}
+                  onChange={e => {
+                    const next = saveAutoBackupSettings({ ...autoBackupSettings, maxDailyBackups: Number(e.target.value) });
+                    setAutoBackupSettings(next);
+                    showToast(`Keeping last ${next.maxDailyBackups} daily backups`);
+                  }}
+                  className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[10px] font-black text-slate-700 outline-none"
+                >
+                  <option value={3}>Keep 3 days</option>
+                  <option value={7}>Keep 7 days</option>
+                  <option value={14}>Keep 14 days</option>
+                  <option value={30}>Keep 30 days</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = saveAutoBackupSettings({ ...autoBackupSettings, enabled: !autoBackupSettings.enabled });
+                    setAutoBackupSettings(next);
+                    showToast(next.enabled ? 'Daily auto-backup enabled' : 'Daily auto-backup paused');
+                  }}
+                  className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${autoBackupSettings.enabled ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}
+                >
+                  {autoBackupSettings.enabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input
+                type="text"
+                value={backupLabel}
+                onChange={e => setBackupLabel(e.target.value)}
+                placeholder="Backup label (e.g. Before GST Filing, Month End...)"
+                className="flex-1 border-2 border-slate-100 rounded-2xl px-4 py-3 text-xs font-bold bg-white outline-none focus:border-indigo-500 text-slate-700"
+              />
+              <button
+                onClick={handleSaveLocalBackup}
+                className="px-6 py-3 bg-slate-900 text-white font-black text-[10px] rounded-2xl hover:bg-slate-800 transition-all uppercase tracking-widest flex items-center justify-center gap-2 shrink-0 active:scale-95"
+              >
+                <Plus size={16} /> Save Local Backup
+              </button>
+            </div>
+
+            {localBackups.length === 0 ? (
+              <div className="py-8 text-center text-xs font-bold text-slate-400 border border-dashed border-slate-200 rounded-2xl bg-white/60">
+                No local backups saved yet. Click &ldquo;Save Local Backup&rdquo; or &ldquo;Add Backup File&rdquo; to create one.
+              </div>
+            ) : (
+              <div className="space-y-3 max-h-80 overflow-y-auto pr-1">
+                {localBackups.map(bkp => (
+                  <div key={bkp.id} className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="font-black text-xs text-slate-800 truncate">{bkp.label}</p>
+                        <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md tracking-wider ${
+                          bkp.source === 'AUTO_SAFETY'
+                            ? 'bg-amber-50 text-amber-700'
+                            : bkp.source === 'AUTO_DAILY'
+                            ? 'bg-indigo-50 text-indigo-700'
+                            : bkp.source === 'IMPORTED'
+                            ? 'bg-blue-50 text-blue-700'
+                            : 'bg-emerald-50 text-emerald-700'
+                        }`}>
+                          {bkp.source === 'AUTO_SAFETY' ? 'Safety' : bkp.source === 'AUTO_DAILY' ? 'Auto Daily' : bkp.source === 'IMPORTED' ? 'Imported' : 'Manual'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 text-[10px] font-bold text-slate-400 flex-wrap">
+                        <span className="inline-flex items-center gap-1"><Clock size={11} /> {new Date(bkp.createdAt).toLocaleString()}</span>
+                        <span>•</span>
+                        <span>{bkp.counts.invoices} Invoices</span>
+                        <span>•</span>
+                        <span>{bkp.counts.customers} Customers</span>
+                        <span>•</span>
+                        <span>{bkp.counts.products} SKUs</span>
+                        <span>•</span>
+                        <span>{(bkp.sizeBytes / 1024).toFixed(1)} KB</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        onClick={() => setPendingRestore({ label: bkp.label, createdAt: bkp.createdAt, origin: bkp.data.companyProfile?.name, data: bkp.data })}
+                        className="px-3.5 py-2 bg-emerald-600 text-white text-[10px] font-black uppercase tracking-wider rounded-xl hover:bg-emerald-700 transition-all flex items-center gap-1.5"
+                      >
+                        <RotateCcw size={13} /> Restore
+                      </button>
+                      <button
+                        onClick={() => {
+                          const safeName = bkp.label.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'LOCAL_BACKUP';
+                          downloadBackupJson(bkp.data, `USHA_${safeName}`);
+                          showToast('Local backup downloaded');
+                        }}
+                        className="p-2 bg-slate-100 text-slate-600 rounded-xl hover:bg-indigo-100 hover:text-indigo-700 transition-all"
+                        title="Download backup JSON"
+                      >
+                        <Download size={15} />
+                      </button>
+                      <button
+                        onClick={() => setPendingDeleteBackup(bkp)}
+                        className="p-2 bg-slate-100 text-slate-500 rounded-xl hover:bg-rose-100 hover:text-rose-600 transition-all"
+                        title="Delete local backup"
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -286,6 +535,56 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
                  </div>
               </div>
            </div>
+        </div>
+      )}
+      {/* Restore Confirmation Modal */}
+      {pendingRestore && (
+        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl z-[500] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[3rem] w-full max-w-md shadow-2xl overflow-hidden animate-in zoom-in duration-300 border border-white/20">
+            <div className="p-10 flex flex-col items-center text-center space-y-5">
+              <div className="p-5 bg-emerald-100 text-emerald-600 rounded-[2rem]">
+                <RotateCcw size={38} />
+              </div>
+              <div className="space-y-2">
+                <h3 className="font-black text-slate-900 text-xl uppercase tracking-tight">Restore Backup?</h3>
+                <p className="text-slate-600 text-xs font-bold leading-relaxed">
+                  {pendingRestore.label}
+                  {pendingRestore.origin ? ` • ${pendingRestore.origin}` : ''}
+                  {pendingRestore.createdAt ? ` (${new Date(pendingRestore.createdAt).toLocaleString()})` : ''}
+                </p>
+                <p className="text-slate-500 text-xs font-medium leading-relaxed">
+                  This will replace your current data with {pendingRestore.data.invoices.length} invoices, {pendingRestore.data.customers.length} customers, and {pendingRestore.data.products.length} SKUs. A safety backup of your current data will be saved automatically.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 w-full pt-2">
+                <button onClick={confirmRestoreBackup} className="w-full py-4 bg-emerald-600 text-white font-black text-xs rounded-2xl uppercase tracking-widest shadow-xl hover:bg-emerald-700 transition-all">Restore Now</button>
+                <button onClick={() => setPendingRestore(null)} className="w-full py-4 bg-slate-100 text-slate-500 font-black text-xs rounded-2xl uppercase tracking-widest hover:bg-slate-200 transition-all">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Local Backup Confirmation Modal */}
+      {pendingDeleteBackup && (
+        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl z-[500] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[3rem] w-full max-w-md shadow-2xl overflow-hidden animate-in zoom-in duration-300 border border-white/20">
+            <div className="p-10 flex flex-col items-center text-center space-y-5">
+              <div className="p-5 bg-rose-100 text-rose-600 rounded-[2rem]">
+                <Trash2 size={36} />
+              </div>
+              <div className="space-y-2">
+                <h3 className="font-black text-slate-900 text-xl uppercase tracking-tight">Delete Local Backup?</h3>
+                <p className="text-slate-500 text-xs font-bold leading-relaxed">
+                  Remove &ldquo;{pendingDeleteBackup.label}&rdquo; from this browser&apos;s saved local backups? This will not affect your live business data.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 w-full pt-2">
+                <button onClick={confirmDeleteLocalBackup} className="w-full py-4 bg-rose-600 text-white font-black text-xs rounded-2xl uppercase tracking-widest shadow-xl hover:bg-rose-700 transition-all">Delete Backup</button>
+                <button onClick={() => setPendingDeleteBackup(null)} className="w-full py-4 bg-slate-100 text-slate-500 font-black text-xs rounded-2xl uppercase tracking-widest hover:bg-slate-200 transition-all">Cancel</button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>
