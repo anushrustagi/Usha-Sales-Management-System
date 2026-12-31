@@ -20,12 +20,33 @@ import Forecasting from './components/Forecasting';
 import MarketingAutomation from './components/MarketingAutomation';
 import Login from './components/Login';
 import { toLocalDateKey } from './services/marketingEngine';
+import { reconcileDuplicateGstinAccounts } from './services/partyAccounts';
 import { fetchServerMarketingLogs, syncMarketingStateToServer, triggerServerDailyScheduler } from './services/marketingClientApi';
 import { Search, Command, X, ArrowRight, User, Package, Calculator } from 'lucide-react';
 
 const App: React.FC = () => {
   const [activeView, setActiveView] = useState<ViewType>(ViewType.DASHBOARD);
-  const [data, setData] = useState<AppData>(loadData());
+  const [data, setData] = useState<AppData>(() => {
+    const initial = loadData();
+    const rec = reconcileDuplicateGstinAccounts({
+      customers: initial.customers,
+      suppliers: initial.suppliers,
+      invoices: initial.invoices,
+      transactions: initial.transactions
+    });
+    if (rec.changed) {
+      const merged = {
+        ...initial,
+        customers: rec.customers,
+        suppliers: rec.suppliers,
+        invoices: rec.invoices,
+        transactions: rec.transactions
+      };
+      saveData(merged);
+      return merged;
+    }
+    return initial;
+  });
   const [isSidebarOpen, setSidebarOpen] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -43,7 +64,13 @@ const App: React.FC = () => {
         try {
           const desktopData = await bridge.load_data();
           if (desktopData) {
-            setData(desktopData);
+            const rec = reconcileDuplicateGstinAccounts({
+              customers: desktopData.customers || [],
+              suppliers: desktopData.suppliers || [],
+              invoices: desktopData.invoices || [],
+              transactions: desktopData.transactions || []
+            });
+            setData(rec.changed ? { ...desktopData, customers: rec.customers, suppliers: rec.suppliers, invoices: rec.invoices, transactions: rec.transactions } : desktopData);
           }
         } catch (e) {
           console.error("Desktop Load Error:", e);

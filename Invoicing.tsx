@@ -15,6 +15,13 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { buildWaMeUrl, formatWhatsAppPhone } from '../services/marketingEngine';
+import {
+  applyUnifiedBalanceDelta,
+  findPartyByGstin,
+  getSelectableParties,
+  normalizeGstin,
+  upsertUnifiedParty
+} from '../services/partyAccounts';
 
 interface InvoicingProps {
   data: AppData;
@@ -175,10 +182,17 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [manualGstin, setManualGstin] = useState('');
 
   const parties = useMemo(() => {
-    return type === 'SALE' ? data.customers : data.suppliers;
+    return getSelectableParties(type, data.customers, data.suppliers);
   }, [data.customers, data.suppliers, type]);
 
   const selectedParty = useMemo(() => parties.find(p => p.id === selectedPartyId), [parties, selectedPartyId]);
+
+  const manualGstinMatch = useMemo(() => {
+    if (selectedPartyId) return null;
+    const norm = normalizeGstin(manualGstin);
+    if (norm.length < 10) return null;
+    return findPartyByGstin(norm, data.customers, data.suppliers).primary || null;
+  }, [selectedPartyId, manualGstin, data.customers, data.suppliers]);
 
   const totals = useMemo(() => {
     const subTotal = items.reduce((acc, curr) => acc + (curr.quantity * curr.rate), 0);
@@ -192,7 +206,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
 
   const enrichInvoice = (inv: Invoice) => {
       if (!inv.partyGstin && inv.partyId && inv.partyId !== 'WALKIN') {
-          const party = (type === 'SALE' ? data.customers : data.suppliers).find(p => p.id === inv.partyId);
+          const party = [...data.customers, ...data.suppliers].find(p => p.id === inv.partyId);
           if (party?.gstin) {
               return { ...inv, partyGstin: party.gstin };
           }
@@ -265,7 +279,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     if (items.length === 0) return alert("Manifest: Add items.");
 
     let updatedProducts = [...data.products];
-    let updatedParties = type === 'SALE' ? [...data.customers] : [...data.suppliers];
+    let updatedCustomers = [...data.customers];
+    let updatedSuppliers = [...data.suppliers];
     let updatedInvoices = [...data.invoices];
     let updatedTransactions = [...data.transactions];
 
@@ -278,23 +293,39 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
             }
         });
         if (editingInvoice.partyId && editingInvoice.partyId !== 'WALKIN') {
-            const pIdx = updatedParties.findIndex(p => p.id === editingInvoice.partyId);
-            if (pIdx > -1) {
-                const oldUnpaid = editingInvoice.grandTotal - editingInvoice.amountPaid;
-                updatedParties[pIdx] = { ...updatedParties[pIdx], outstandingBalance: updatedParties[pIdx].outstandingBalance - oldUnpaid };
-            }
+            const oldUnpaid = editingInvoice.grandTotal - editingInvoice.amountPaid;
+            // Revert impact in terms of net receivable: Sale increased receivable; Purchase decreased receivable
+            const revertDelta = editingInvoice.type === 'SALE' ? -oldUnpaid : oldUnpaid;
+            const revRes = applyUnifiedBalanceDelta({
+              customers: updatedCustomers,
+              suppliers: updatedSuppliers,
+              partyId: editingInvoice.partyId,
+              partyGstin: editingInvoice.partyGstin,
+              deltaReceivable: revertDelta
+            });
+            updatedCustomers = revRes.customers;
+            updatedSuppliers = revRes.suppliers;
         }
         updatedInvoices = updatedInvoices.filter(i => i.id !== editingInvoice.id);
         updatedTransactions = updatedTransactions.filter(t => !t.description.includes(`#${editingInvoice.invoiceNo}`));
     }
 
     const isManual = !selectedPartyId;
-    const partyName = toTitleCase(isManual ? manualName : selectedParty?.name || '');
-    const partyPhone = isManual ? manualPhone : selectedParty?.phone;
-    const partyAddress = (isManual ? manualAddress : selectedParty?.address) ? toTitleCase(isManual ? manualAddress : selectedParty?.address || '') : (isManual ? manualAddress : selectedParty?.address);
-    const partyArea = (isManual ? manualArea : selectedParty?.area) ? toTitleCase(isManual ? manualArea : selectedParty?.area || '') : (isManual ? manualArea : selectedParty?.area);
-    const partySubArea = (isManual ? manualSubArea : selectedParty?.subArea) ? toTitleCase(isManual ? manualSubArea : selectedParty?.subArea || '') : (isManual ? manualSubArea : selectedParty?.subArea);
-    const partyGstin = (isManual ? manualGstin : selectedParty?.gstin)?.toUpperCase();
+    const rawGstin = normalizeGstin(isManual ? manualGstin : selectedParty?.gstin);
+    const gstinMatch = rawGstin.length >= 10 ? findPartyByGstin(rawGstin, updatedCustomers, updatedSuppliers).primary : undefined;
+
+    const effectiveParty = selectedParty || gstinMatch;
+    const effectivePartyId = effectiveParty?.id || 'WALKIN';
+
+    const partyName = toTitleCase(effectiveParty?.name || manualName || '');
+    const partyPhone = isManual ? (manualPhone || effectiveParty?.phone) : selectedParty?.phone;
+    const rawAddr = isManual ? (manualAddress || effectiveParty?.address) : selectedParty?.address;
+    const partyAddress = rawAddr ? toTitleCase(rawAddr) : rawAddr;
+    const rawArea = isManual ? (manualArea || effectiveParty?.area) : selectedParty?.area;
+    const partyArea = rawArea ? toTitleCase(rawArea) : rawArea;
+    const rawSubArea = isManual ? (manualSubArea || effectiveParty?.subArea) : selectedParty?.subArea;
+    const partySubArea = rawSubArea ? toTitleCase(rawSubArea) : rawSubArea;
+    const partyGstin = rawGstin || undefined;
 
     const invoiceId = editingInvoice ? editingInvoice.id : Math.random().toString(36).substr(2, 9);
     const normalizedItems = items.map(it => ({
@@ -305,9 +336,43 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     }));
     
     const normalizedPaymentRef = paymentRef.trim().toUpperCase() || undefined;
+    let finalPartyId = effectivePartyId;
+
+    items.forEach(it => {
+      const pIdx = updatedProducts.findIndex(p => p.id === it.productId);
+      if (pIdx > -1) {
+        const diff = type === 'SALE' ? -it.quantity : it.quantity;
+        updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock + diff };
+      }
+    });
+
+    if (effectivePartyId && effectivePartyId !== 'WALKIN') {
+      const unpaid = totals.grandTotal - amountPaid;
+      const deltaReceivable = type === 'SALE' ? unpaid : -unpaid;
+      const applied = applyUnifiedBalanceDelta({
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers,
+        partyId: effectivePartyId,
+        partyGstin,
+        deltaReceivable,
+        ensureSide: type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER',
+        fallbackProfile: {
+          name: partyName,
+          phone: partyPhone,
+          address: partyAddress,
+          area: partyArea,
+          subArea: partySubArea,
+          gstin: partyGstin
+        }
+      });
+      updatedCustomers = applied.customers;
+      updatedSuppliers = applied.suppliers;
+      finalPartyId = applied.canonicalPartyId;
+    }
+
     const newInvoice: Invoice = {
       id: invoiceId, invoiceNo: invoiceNo.toUpperCase(), date: new Date(invoiceDate).toISOString(), 
-      partyId: selectedPartyId || 'WALKIN',
+      partyId: finalPartyId,
       partyName, partyPhone, partyAddress, partyArea, partySubArea, partyGstin, items: normalizedItems, 
       subTotal: totals.subTotal, totalGst: totals.totalGst, grandTotal: totals.grandTotal,
       amountPaid, type, subType, paymentMode,
@@ -324,24 +389,6 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       shippingDetails: enableShipping ? { name: toTitleCase(shipName), address: toTitleCase(shipAddress), gstin: (shipGstin || '').toUpperCase() } : undefined
     };
 
-    items.forEach(it => {
-      const pIdx = updatedProducts.findIndex(p => p.id === it.productId);
-      if (pIdx > -1) {
-        const diff = type === 'SALE' ? -it.quantity : it.quantity;
-        updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock + diff };
-      }
-    });
-
-    if (selectedPartyId) {
-      const pIdx = updatedParties.findIndex(p => p.id === selectedPartyId);
-      if (pIdx > -1) {
-        updatedParties[pIdx] = { 
-          ...updatedParties[pIdx], 
-          outstandingBalance: (updatedParties[pIdx].outstandingBalance || 0) + (totals.grandTotal - amountPaid) 
-        };
-      }
-    }
-
     updatedInvoices.push(newInvoice);
     updatedInvoices.sort((a, b) => {
       const diff = new Date(a.date).getTime() - new Date(b.date).getTime();
@@ -349,15 +396,15 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       return a.invoiceNo.localeCompare(b.invoiceNo, undefined, { numeric: true });
     });
 
-    if (type === 'SALE' && selectedPartyId) {
-      const pIdx = updatedParties.findIndex(p => p.id === selectedPartyId);
+    if (type === 'SALE' && finalPartyId && finalPartyId !== 'WALKIN') {
+      const pIdx = updatedCustomers.findIndex(p => p.id === finalPartyId);
       if (pIdx > -1) {
         const customerSales = updatedInvoices
-          .filter(i => i.type === 'SALE' && i.partyId === selectedPartyId)
+          .filter(i => i.type === 'SALE' && i.partyId === finalPartyId)
           .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
         const latestSale = customerSales[0];
-        updatedParties[pIdx] = {
-          ...updatedParties[pIdx],
+        updatedCustomers[pIdx] = {
+          ...updatedCustomers[pIdx],
           lastPurchaseDate: latestSale?.date,
           lastPurchasedItem: latestSale?.items?.[0]?.productName
         };
@@ -370,7 +417,11 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       description: `${type} ${subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${invoiceNo} [${paymentMode}${normalizedPaymentRef ? ` • Ref: ${normalizedPaymentRef}` : ''}] — ${partyName}`, 
       amount: amountPaid, 
       type: type === 'SALE' ? 'CREDIT' : 'DEBIT', 
-      category: type === 'SALE' ? 'Sale' : 'Purchase' 
+      category: type === 'SALE' ? 'Sale' : 'Purchase',
+      paymentMode,
+      paymentRef: normalizedPaymentRef,
+      partyId: finalPartyId !== 'WALKIN' ? finalPartyId : undefined,
+      partyName
     });
     updatedTransactions.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
@@ -378,7 +429,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       invoices: updatedInvoices, 
       transactions: updatedTransactions, 
       products: updatedProducts, 
-      [type === 'SALE' ? 'customers' : 'suppliers']: updatedParties 
+      customers: updatedCustomers,
+      suppliers: updatedSuppliers
     });
 
     resetForm();
@@ -430,7 +482,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     if (!confirm("Are you sure? This will revert stock and balances associated with this invoice.")) return;
 
     let updatedProducts = [...data.products];
-    let updatedParties = type === 'SALE' ? [...data.customers] : [...data.suppliers];
+    let updatedCustomers = [...data.customers];
+    let updatedSuppliers = [...data.suppliers];
     let updatedInvoices = [...data.invoices];
     let updatedTransactions = [...data.transactions];
 
@@ -443,25 +496,31 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     });
 
     if (inv.partyId && inv.partyId !== 'WALKIN') {
-        const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
-        if (pIdx > -1) {
-            const unpaid = inv.grandTotal - inv.amountPaid;
-            updatedParties[pIdx] = { ...updatedParties[pIdx], outstandingBalance: updatedParties[pIdx].outstandingBalance - unpaid };
-        }
+        const unpaid = inv.grandTotal - inv.amountPaid;
+        const revertDelta = inv.type === 'SALE' ? -unpaid : unpaid;
+        const revRes = applyUnifiedBalanceDelta({
+          customers: updatedCustomers,
+          suppliers: updatedSuppliers,
+          partyId: inv.partyId,
+          partyGstin: inv.partyGstin,
+          deltaReceivable: revertDelta
+        });
+        updatedCustomers = revRes.customers;
+        updatedSuppliers = revRes.suppliers;
     }
 
     updatedInvoices = updatedInvoices.filter(i => i.id !== inv.id);
     updatedTransactions = updatedTransactions.filter(t => !t.description.includes(`#${inv.invoiceNo}`));
 
     if (type === 'SALE' && inv.partyId && inv.partyId !== 'WALKIN') {
-      const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
+      const pIdx = updatedCustomers.findIndex(p => p.id === inv.partyId);
       if (pIdx > -1) {
         const customerSales = updatedInvoices
           .filter(i => i.type === 'SALE' && i.partyId === inv.partyId)
           .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
         const latestSale = customerSales[0];
-        updatedParties[pIdx] = {
-          ...updatedParties[pIdx],
+        updatedCustomers[pIdx] = {
+          ...updatedCustomers[pIdx],
           lastPurchaseDate: latestSale?.date,
           lastPurchasedItem: latestSale?.items?.[0]?.productName
         };
@@ -472,7 +531,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         invoices: updatedInvoices, 
         transactions: updatedTransactions, 
         products: updatedProducts, 
-        [type === 'SALE' ? 'customers' : 'suppliers']: updatedParties 
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers
     });
   };
 
@@ -493,19 +553,23 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     };
 
     const updatedInvoices = data.invoices.map(i => i.id === inv.id ? updatedInvoice : i);
-    let updatedParties = type === 'SALE' ? [...data.customers] : [...data.suppliers];
+    let updatedCustomers = [...data.customers];
+    let updatedSuppliers = [...data.suppliers];
 
     if (inv.partyId && inv.partyId !== 'WALKIN') {
-      const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
-      if (pIdx > -1) {
-        const oldUnpaid = inv.grandTotal - inv.amountPaid;
-        const newUnpaid = inv.grandTotal - newAmountPaid;
-        const delta = newUnpaid - oldUnpaid;
-        updatedParties[pIdx] = {
-          ...updatedParties[pIdx],
-          outstandingBalance: (updatedParties[pIdx].outstandingBalance || 0) + delta
-        };
-      }
+      const oldUnpaid = inv.grandTotal - inv.amountPaid;
+      const newUnpaid = inv.grandTotal - newAmountPaid;
+      const unpaidDelta = newUnpaid - oldUnpaid;
+      const deltaReceivable = inv.type === 'SALE' ? unpaidDelta : -unpaidDelta;
+      const applied = applyUnifiedBalanceDelta({
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers,
+        partyId: inv.partyId,
+        partyGstin: inv.partyGstin,
+        deltaReceivable
+      });
+      updatedCustomers = applied.customers;
+      updatedSuppliers = applied.suppliers;
     }
 
     const txDescription = `${inv.type} ${inv.subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${inv.invoiceNo} [${newPaymentMode}${normalizedRef ? ` • Ref: ${normalizedRef}` : ''}] — ${inv.partyName}`;
@@ -515,7 +579,9 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       updatedTransactions[txIdx] = {
         ...updatedTransactions[txIdx],
         amount: newAmountPaid,
-        description: txDescription
+        description: txDescription,
+        paymentMode: newPaymentMode,
+        paymentRef: normalizedRef
       };
     } else {
       updatedTransactions.push({
@@ -524,14 +590,19 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         description: txDescription,
         amount: newAmountPaid,
         type: inv.type === 'SALE' ? 'CREDIT' : 'DEBIT',
-        category: inv.type === 'SALE' ? 'Sale' : 'Purchase'
+        category: inv.type === 'SALE' ? 'Sale' : 'Purchase',
+        paymentMode: newPaymentMode,
+        paymentRef: normalizedRef,
+        partyId: inv.partyId !== 'WALKIN' ? inv.partyId : undefined,
+        partyName: inv.partyName
       });
     }
 
     updateData({
       invoices: updatedInvoices,
       transactions: updatedTransactions,
-      [type === 'SALE' ? 'customers' : 'suppliers']: updatedParties
+      customers: updatedCustomers,
+      suppliers: updatedSuppliers
     });
 
     if (detailInvoice?.id === inv.id) {
@@ -1208,7 +1279,21 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                            <User className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300" size={18} />
                            <select className="w-full border-2 border-slate-100 rounded-2xl p-3.5 pl-11 bg-slate-50 outline-none font-bold text-slate-800 text-xs focus:border-blue-500 transition-all appearance-none" value={selectedPartyId} onChange={e => setSelectedPartyId(e.target.value)}>
                              <option value="">— Walk-in / Manual Entry —</option>
-                             {parties.map(p => <option key={p.id} value={p.id}>{toTitleCase(p.name)} {p.gstin ? `[${p.gstin.toUpperCase()}]` : ''} — Bal: ₹{p.outstandingBalance.toLocaleString()}</option>)}
+                             {parties.map(p => {
+                               const bal = Number(p.outstandingBalance) || 0;
+                               const balLabel = p.isDual
+                                 ? bal === 0
+                                   ? 'Settled'
+                                   : type === 'SALE'
+                                     ? (bal > 0 ? `Dr ₹${bal.toLocaleString()}` : `Cr ₹${Math.abs(bal).toLocaleString()}`)
+                                     : (bal > 0 ? `Cr ₹${bal.toLocaleString()}` : `Dr ₹${Math.abs(bal).toLocaleString()}`)
+                                 : `Bal: ₹${bal.toLocaleString()}`;
+                               return (
+                                 <option key={`${p.id}-${p.isCrossSide ? 'x' : 'a'}`} value={p.id}>
+                                   {toTitleCase(p.name)}{p.gstin ? ` [${p.gstin.toUpperCase()}]` : ''}{p.isDual ? ' • Dual A/C' : ''} — {balLabel}
+                                 </option>
+                               );
+                             })}
                            </select>
                         </div>
                         <button onClick={() => setShowQuickPartyModal(true)} className={`px-5 py-3 ${themeClasses.bg} text-white rounded-2xl shadow-lg flex items-center gap-2 active:scale-95 transition-all shrink-0`} title="Register New Identity"><UserPlus size={18} /></button>
@@ -1240,6 +1325,15 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                       <div className="space-y-1">
                         <label className="text-[9px] font-black uppercase text-slate-400">Tax ID (GSTIN)</label>
                         <input type="text" className="w-full border-2 border-white rounded-xl p-3 text-xs font-bold bg-white outline-none shadow-sm disabled:opacity-50 uppercase" value={!selectedPartyId ? manualGstin : (selectedParty?.gstin || '').toUpperCase()} onChange={e => setManualGstin(toUpperText(e.target.value))} disabled={!!selectedPartyId} placeholder="GSTIN (Optional)" />
+                        {manualGstinMatch && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPartyId(manualGstinMatch.id)}
+                            className="text-[9px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg px-2 py-1 mt-1 inline-flex items-center gap-1 hover:bg-indigo-100 transition-all"
+                          >
+                            Matches {toTitleCase(manualGstinMatch.name)} — Click to link same account
+                          </button>
+                        )}
                       </div>
                       <div className="space-y-1">
                         <label className="text-[9px] font-black uppercase text-slate-400">Full Address</label>
@@ -1308,19 +1402,33 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
               <div className="overflow-x-auto">
                 <table className="w-full text-left">
                   <thead className="bg-slate-50/30 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b">
-                    <tr><th className="px-6 py-4 min-w-[240px]">Description of Goods</th><th className="px-4 py-4 text-center">Qty</th><th className="px-4 py-4 text-right">Rate</th><th className="px-6 py-4 text-right">Value</th><th className="px-4 py-4"></th></tr>
+                    <tr>
+                      <th className="px-4 py-3.5 min-w-[190px]">Description of Goods</th>
+                      <th className="px-2 py-3.5 text-center w-24">HSN</th>
+                      <th className="px-2 py-3.5 text-center w-16">GST %</th>
+                      <th className="px-2 py-3.5 text-center w-16">Qty</th>
+                      <th className="px-2 py-3.5 text-right w-24">Rate</th>
+                      <th className="px-4 py-3.5 text-right w-28">Value</th>
+                      <th className="px-2 py-3.5 w-10"></th>
+                    </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-50">
                     {items.map((item, index) => (
                       <tr key={index} className="hover:bg-slate-50/50 transition-all group">
-                        <td className="px-6 py-3.5">
+                        <td className="px-4 py-3">
                            <input list="plist" className="w-full bg-transparent outline-none font-bold text-slate-800 text-sm" placeholder="Start typing product name..." value={item.productName} onChange={e => updateItem(index, 'productName', e.target.value)} />
-                           <input type="text" className="w-full bg-transparent outline-none font-medium text-slate-400 text-[10px] mt-1" placeholder="Add remarks/specifications..." value={item.remarks || ''} onChange={e => updateItem(index, 'remarks', e.target.value)} />
+                           <input type="text" className="w-full bg-transparent outline-none font-medium text-slate-400 text-[10px] mt-0.5" placeholder="Add remarks/specifications..." value={item.remarks || ''} onChange={e => updateItem(index, 'remarks', e.target.value)} />
                          </td>
-                        <td className="px-4 py-3.5 text-center"><input type="number" className="w-16 text-center bg-slate-50 rounded-xl p-2.5 outline-none font-bold text-xs" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} /></td>
-                        <td className="px-4 py-3.5 text-right"><input type="number" className="w-24 text-right bg-slate-50 rounded-xl p-2.5 outline-none font-bold text-xs" value={item.rate} onChange={e => updateItem(index, 'rate', Number(e.target.value))} /></td>
-                        <td className="px-6 py-3.5 text-right font-black text-slate-900 tabular-nums text-sm">₹{item.amount.toLocaleString()}</td>
-                        <td className="px-4 py-3.5 text-right"><button onClick={() => setItems(items.filter((_, i) => i !== index))} className="p-2 text-slate-200 hover:text-rose-500 transition-colors"><Trash2 size={16} /></button></td>
+                        <td className="px-2 py-3 text-center">
+                          <input type="text" className="w-20 text-center bg-slate-50 rounded-lg px-2 py-2 outline-none font-bold text-xs uppercase text-slate-700 border border-transparent focus:border-blue-300" placeholder="HSN" value={item.hsn || ''} onChange={e => updateItem(index, 'hsn', e.target.value)} />
+                        </td>
+                        <td className="px-2 py-3 text-center">
+                          <input type="number" className="w-14 text-center bg-slate-50 rounded-lg px-1.5 py-2 outline-none font-bold text-xs text-emerald-700 border border-transparent focus:border-emerald-300" placeholder="0" value={item.gstRate} onChange={e => updateItem(index, 'gstRate', Number(e.target.value))} />
+                        </td>
+                        <td className="px-2 py-3 text-center"><input type="number" className="w-14 text-center bg-slate-50 rounded-lg px-1.5 py-2 outline-none font-bold text-xs" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} /></td>
+                        <td className="px-2 py-3 text-right"><input type="number" className="w-24 text-right bg-slate-50 rounded-lg px-2 py-2 outline-none font-bold text-xs" value={item.rate} onChange={e => updateItem(index, 'rate', Number(e.target.value))} /></td>
+                        <td className="px-4 py-3 text-right font-black text-slate-900 tabular-nums text-sm whitespace-nowrap">₹{item.amount.toLocaleString()}</td>
+                        <td className="px-2 py-3 text-right"><button onClick={() => setItems(items.filter((_, i) => i !== index))} className="p-1.5 text-slate-300 hover:text-rose-500 transition-colors"><Trash2 size={15} /></button></td>
                       </tr>
                     ))}
                   </tbody>
@@ -1350,16 +1458,16 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
           </div>
 
           <div className="lg:col-span-4 xl:col-span-3 space-y-5 min-w-0">
-             <div className="bg-white p-5 xl:p-6 rounded-[2rem] xl:rounded-[2.5rem] border border-slate-200 shadow-sm sticky top-4 space-y-5">
-                <div className="flex items-center gap-3"><div className={`p-3 ${themeClasses.bg} text-white rounded-xl shadow-lg`}><Calculator size={20} /></div><h3 className="font-black text-slate-800 text-[11px] uppercase tracking-widest">Financial Summary</h3></div>
+             <div className="bg-white p-4 xl:p-5 rounded-[1.75rem] border border-slate-200 shadow-sm sticky top-3 space-y-3.5">
+                <div className="flex items-center gap-2.5"><div className={`p-2 ${themeClasses.bg} text-white rounded-lg shadow`}><Calculator size={16} /></div><h3 className="font-black text-slate-800 text-[10px] uppercase tracking-widest">Financial Summary</h3></div>
                 
-                <div className="space-y-3 pb-5 border-b border-slate-100">
-                  <div className="flex justify-between text-[11px] font-bold text-slate-400 uppercase tracking-widest"><span>Net Value</span><span className="tabular-nums">₹{totals.subTotal.toLocaleString()}</span></div>
+                <div className="space-y-2 pb-3 border-b border-slate-100">
+                  <div className="flex justify-between text-[10px] font-bold text-slate-400 uppercase tracking-wider"><span>Net Value</span><span className="tabular-nums">₹{totals.subTotal.toLocaleString()}</span></div>
                   {(() => {
                     const brackets = getTaxBreakdown(items, isIgst);
                     if (brackets.length === 0) return null;
                     return (
-                      <div className="space-y-1.5 py-2 border-y border-slate-50">
+                      <div className="space-y-1 py-1.5 border-y border-slate-50">
                         {brackets.map(b =>
                           isIgst ? (
                             <div key={`draft-igst-${b.rate}`} className="flex justify-between text-[10px] font-bold text-emerald-600/80 uppercase tracking-wider">
@@ -1382,32 +1490,32 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                       </div>
                     );
                   })()}
-                  <div className="flex justify-between text-[11px] font-bold text-emerald-600 uppercase tracking-widest"><span>Total Tax</span><span className="tabular-nums">+ ₹{totals.totalGst.toLocaleString()}</span></div>
-                  <div className="flex items-center justify-between text-[11px] font-bold text-rose-600 uppercase tracking-widest">
+                  <div className="flex justify-between text-[10px] font-bold text-emerald-600 uppercase tracking-wider"><span>Total Tax</span><span className="tabular-nums">+ ₹{totals.totalGst.toLocaleString()}</span></div>
+                  <div className="flex items-center justify-between text-[10px] font-bold text-rose-600 uppercase tracking-wider">
                     <span>Discount (-)</span>
-                    <input type="number" className="w-24 text-right bg-slate-50 rounded-lg px-2 py-1 outline-none border-2 border-transparent focus:border-rose-300 tabular-nums font-black" value={discount || ''} onChange={e => setDiscount(Number(e.target.value))} placeholder="0" />
+                    <input type="number" className="w-20 text-right bg-slate-50 rounded-lg px-2 py-1 outline-none border border-slate-200 focus:border-rose-300 tabular-nums font-black" value={discount || ''} onChange={e => setDiscount(Number(e.target.value))} placeholder="0" />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] font-bold text-blue-600 uppercase tracking-widest">
+                  <div className="flex items-center justify-between text-[10px] font-bold text-blue-600 uppercase tracking-wider">
                     <span>Extra Chg (+)</span>
-                    <input type="number" className="w-24 text-right bg-slate-50 rounded-lg px-2 py-1 outline-none border-2 border-transparent focus:border-blue-300 tabular-nums font-black" value={extraCharges || ''} onChange={e => setExtraCharges(Number(e.target.value))} placeholder="0" />
+                    <input type="number" className="w-20 text-right bg-slate-50 rounded-lg px-2 py-1 outline-none border border-slate-200 focus:border-blue-300 tabular-nums font-black" value={extraCharges || ''} onChange={e => setExtraCharges(Number(e.target.value))} placeholder="0" />
                   </div>
-                  {totals.roundOff !== 0 && <div className="flex justify-between text-[11px] font-bold text-slate-400 uppercase tracking-widest"><span>Round Off</span><span className="tabular-nums">{totals.roundOff > 0 ? '+' : ''}{totals.roundOff.toFixed(2)}</span></div>}
-                  <div className="pt-6 flex flex-col gap-2"><span className="text-[10px] font-black text-slate-400 uppercase tracking-[0.3em]">Grand Total</span><span className="text-4xl font-black text-slate-900 tracking-tighter tabular-nums leading-none">₹{totals.grandTotal.toLocaleString()}</span></div>
+                  {totals.roundOff !== 0 && <div className="flex justify-between text-[10px] font-bold text-slate-400 uppercase tracking-wider"><span>Round Off</span><span className="tabular-nums">{totals.roundOff > 0 ? '+' : ''}{totals.roundOff.toFixed(2)}</span></div>}
+                  <div className="pt-2 flex items-baseline justify-between gap-2"><span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Grand Total</span><span className="text-2xl font-black text-slate-900 tracking-tighter tabular-nums leading-none">₹{totals.grandTotal.toLocaleString()}</span></div>
                 </div>
 
-                <div className="space-y-6">
-                  <div className="space-y-2">
+                <div className="space-y-3">
+                  <div className="space-y-1">
                     <div className="flex justify-between items-center">
-                      <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.3em]">{type === 'SALE' ? 'Received Amount' : 'Settled Amount'}</label>
+                      <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{type === 'SALE' ? 'Received Amount' : 'Settled Amount'}</label>
                       {totals.grandTotal > 0 && (
-                        <button type="button" onClick={() => setAmountPaid(totals.grandTotal)} className="text-[9px] font-black text-blue-600 uppercase tracking-widest hover:underline">Full Paid</button>
+                        <button type="button" onClick={() => setAmountPaid(totals.grandTotal)} className="text-[9px] font-black text-blue-600 uppercase tracking-wider hover:underline">Full Paid</button>
                       )}
                     </div>
-                    <input type="number" className="w-full border-2 border-slate-100 rounded-2xl p-5 text-2xl font-black bg-slate-50 outline-none focus:border-blue-500" placeholder="0.00" value={amountPaid} onChange={e => setAmountPaid(Number(e.target.value))} />
+                    <input type="number" className="w-full border-2 border-slate-100 rounded-xl px-3.5 py-2.5 text-xl font-black bg-slate-50 outline-none focus:border-blue-500 tabular-nums" placeholder="0.00" value={amountPaid} onChange={e => setAmountPaid(Number(e.target.value))} />
                   </div>
-                  <div className="space-y-2">
-                    <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.3em]">Payment Mode</label>
-                    <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Payment Mode</label>
+                    <div className="grid grid-cols-2 gap-1.5">
                       {([
                         { id: 'CASH', label: 'Cash', icon: WalletIcon },
                         { id: 'UPI', label: 'UPI', icon: Smartphone },
@@ -1421,20 +1529,20 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                             key={mode.id}
                             type="button"
                             onClick={() => setPaymentMode(mode.id)}
-                            className={`flex items-center justify-center gap-2 py-3 px-3 rounded-xl text-[10px] font-black uppercase tracking-widest border-2 transition-all ${active ? `${themeClasses.bg} text-white border-transparent shadow-lg` : 'bg-slate-50 text-slate-500 border-slate-100 hover:border-slate-300'}`}
+                            className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-[10px] font-black uppercase tracking-wider border transition-all ${active ? `${themeClasses.bg} text-white border-transparent shadow` : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}
                           >
-                            <Icon size={14} />
+                            <Icon size={13} />
                             <span>{mode.label}</span>
                           </button>
                         );
                       })}
                     </div>
                   </div>
-                  <div className="space-y-2">
-                    <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.3em]">Txn ID / Ref #</label>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Txn ID / Ref #</label>
                     <input
                       type="text"
-                      className="w-full border-2 border-slate-100 rounded-2xl p-4 text-xs font-bold bg-slate-50 outline-none focus:border-blue-500 uppercase"
+                      className="w-full border-2 border-slate-100 rounded-xl px-3 py-2 text-xs font-bold bg-slate-50 outline-none focus:border-blue-500 uppercase"
                       placeholder={
                         paymentMode === 'UPI' ? 'UPI Ref / UTR / Txn ID'
                         : paymentMode === 'CHEQUE' ? 'Cheque No / Bank'
@@ -1445,9 +1553,9 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                       onChange={e => setPaymentRef(toUpperText(e.target.value))}
                     />
                   </div>
-                  <div className="space-y-1.5">
-                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">Print Copy Preset</label>
-                    <div className="grid grid-cols-3 gap-1.5">
+                  <div className="space-y-1">
+                    <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Print Copy Preset</label>
+                    <div className="grid grid-cols-3 gap-1">
                       {([
                         { id: 'ORIGINAL', label: 'Orig.' },
                         { id: 'DUPLICATE', label: 'Dup.' },
@@ -1457,7 +1565,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                           key={cp.id}
                           type="button"
                           onClick={() => setPrintCopyPreset(cp.id)}
-                          className={`py-2 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all ${printCopyPreset === cp.id ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'}`}
+                          className={`py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all ${printCopyPreset === cp.id ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'}`}
                           title={cp.id === 'ORIGINAL' ? 'Original for Recipient' : cp.id === 'DUPLICATE' ? 'Duplicate for Transporter' : 'Triplicate for Supplier'}
                         >
                           {cp.label}
@@ -1465,16 +1573,16 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                       ))}
                     </div>
                   </div>
-                  <div className={`p-4 rounded-2xl flex justify-between items-center ${remainingBalance > 0 ? 'bg-rose-50 text-rose-600 border border-rose-100' : 'bg-emerald-50 text-emerald-600 border border-emerald-100'}`}>
-                    <div className="flex flex-col"><span className="text-[9px] font-black uppercase opacity-60">Balance Due</span><span className="font-black text-lg tabular-nums">₹{remainingBalance.toLocaleString()}</span></div>
-                    {remainingBalance === 0 ? <CheckCircle className="text-emerald-500" size={24} /> : <AlertCircle className="text-rose-500" size={24} />}
+                  <div className={`px-3.5 py-2.5 rounded-xl flex justify-between items-center ${remainingBalance > 0 ? 'bg-rose-50 text-rose-600 border border-rose-100' : 'bg-emerald-50 text-emerald-600 border border-emerald-100'}`}>
+                    <div className="flex flex-col"><span className="text-[9px] font-black uppercase opacity-70">Balance Due</span><span className="font-black text-base tabular-nums">₹{remainingBalance.toLocaleString()}</span></div>
+                    {remainingBalance === 0 ? <CheckCircle className="text-emerald-500" size={20} /> : <AlertCircle className="text-rose-500" size={20} />}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                    {editingInvoice && <button onClick={resetForm} className="py-3.5 bg-slate-100 text-slate-600 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all">Cancel Edit</button>}
-                    {!editingInvoice && <button onClick={() => handlePrint(null)} className="py-3.5 bg-slate-100 text-slate-600 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all flex items-center justify-center gap-1.5"><Printer size={15} /> Print</button>}
-                    <button onClick={handleSaveInvoice} className={`py-3.5 text-white font-black rounded-xl shadow-lg uppercase tracking-wider text-[10px] active:scale-95 transition-all ${editingInvoice ? 'bg-amber-600' : themeClasses.bg}`}>{editingInvoice ? 'Update' : 'Post Ledger'}</button>
+                <div className="grid grid-cols-2 gap-2.5">
+                    {editingInvoice && <button onClick={resetForm} className="py-3 bg-slate-100 text-slate-600 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all">Cancel Edit</button>}
+                    {!editingInvoice && <button onClick={() => handlePrint(null)} className="py-3 bg-slate-100 text-slate-600 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all flex items-center justify-center gap-1.5"><Printer size={14} /> Print</button>}
+                    <button onClick={handleSaveInvoice} className={`py-3 text-white font-black rounded-xl shadow-lg uppercase tracking-wider text-[10px] active:scale-95 transition-all ${editingInvoice ? 'bg-amber-600' : themeClasses.bg}`}>{editingInvoice ? 'Update' : 'Post Ledger'}</button>
                 </div>
              </div>
           </div>
@@ -1589,13 +1697,13 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                         <ChevronDown size={12} className={`transition-transform ${dateSortOrder === 'ASC' ? 'rotate-180' : ''}`} />
                       </button>
                     </th>
-                    <th className="px-4 py-5">Voucher #</th><th className="px-4 py-5">Identity Profile</th><th className="px-4 py-5">Payment</th><th className="text-right px-6 py-5">Grand Total</th><th className="px-6 py-5 text-center">Action</th>
+                    <th className="px-4 py-5">Voucher #</th><th className="px-4 py-5">Identity Profile</th><th className="px-4 py-5">Payment</th><th className="px-4 py-5">Txn ID</th><th className="text-right px-6 py-5">Grand Total</th><th className="px-6 py-5 text-center">Action</th>
                   </tr>
                </thead>
                <tbody className="divide-y divide-slate-50">
                   {filteredLogInvoices.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-6 py-12 text-center text-xs font-bold text-slate-400">
+                      <td colSpan={7} className="px-6 py-12 text-center text-xs font-bold text-slate-400">
                         No {type === 'SALE' ? 'sales invoices' : 'purchase bills'} match your current filters.
                       </td>
                     </tr>
@@ -1620,13 +1728,19 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                                  {inv.paymentMode || 'CASH'}
                                </span>
                              </div>
-                             {inv.paymentRef && (
-                               <span className="block text-[9px] font-bold text-slate-500 mt-0.5 uppercase">Txn: {inv.paymentRef}</span>
-                             )}
                              {hasDue && (
                                <span className="block text-[9px] font-bold text-rose-500 mt-0.5">Due: ₹{(inv.grandTotal - inv.amountPaid).toLocaleString()}</span>
                              )}
                            </button>
+                       </td>
+                       <td className="px-4 py-4 whitespace-nowrap">
+                         <button onClick={() => openPaymentUpdateModal(inv)} className="text-left hover:bg-slate-100 px-2 py-1 rounded-lg transition-all" title="Click to add or edit Txn ID">
+                           {inv.paymentRef ? (
+                             <span className="inline-block px-2 py-0.5 bg-indigo-50 text-indigo-700 rounded text-[10px] font-black uppercase tracking-wider">{inv.paymentRef}</span>
+                           ) : (
+                             <span className="text-[10px] font-bold text-slate-300">— Add</span>
+                           )}
+                         </button>
                        </td>
                        <td className="px-6 py-4 text-right font-black text-blue-600 tabular-nums whitespace-nowrap">₹{inv.grandTotal.toLocaleString()}</td>
                        <td className="px-6 py-4">
@@ -1916,12 +2030,22 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                 </div>
                 <button onClick={() => setShowQuickPartyModal(false)} className="p-3 text-slate-400 hover:bg-white rounded-full transition-all"><X size={28}/></button>
              </div>
-             <QuickPartyForm type={type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER'} onSave={(p) => {
-                const key = type === 'SALE' ? 'customers' : 'suppliers';
-                updateData({ [key]: [...(data[key] as any), p] });
-                setSelectedPartyId(p.id);
-                setShowQuickPartyModal(false);
-             }} />
+             <QuickPartyForm
+                type={type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER'}
+                customers={data.customers}
+                suppliers={data.suppliers}
+                onSave={(p) => {
+                  const res = upsertUnifiedParty({
+                    customers: data.customers,
+                    suppliers: data.suppliers,
+                    targetSide: type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER',
+                    party: p
+                  });
+                  updateData({ customers: res.customers, suppliers: res.suppliers });
+                  setSelectedPartyId(res.savedParty.id);
+                  setShowQuickPartyModal(false);
+                }}
+             />
           </div>
         </div>
       )}
@@ -1929,40 +2053,75 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       {/* QUICK PRODUCT MODAL */}
       {showQuickProductModal && (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl z-[500] flex items-center justify-center p-4 no-print">
-          <div className="bg-white rounded-[3.5rem] w-full max-w-lg shadow-2xl overflow-hidden animate-in zoom-in border border-white/20">
-             <div className="p-8 border-b bg-slate-50/50 flex items-center justify-between">
-                <div className="flex items-center gap-4">
-                  <div className="p-4 rounded-2xl shadow-xl bg-slate-900 text-white"><PackagePlus size={24}/></div>
-                  <h3 className="font-black text-slate-800 uppercase tracking-tighter text-xl">Quick SKU Registry</h3>
+          <div className="bg-white rounded-[2.5rem] w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in border border-white/20">
+             <div className="px-7 py-5 border-b bg-slate-50/50 flex items-center justify-between sticky top-0 z-10">
+                <div className="flex items-center gap-3">
+                  <div className="p-3 rounded-xl shadow bg-slate-900 text-white"><PackagePlus size={20}/></div>
+                  <h3 className="font-black text-slate-800 uppercase tracking-tight text-lg">Quick SKU Registry</h3>
                 </div>
-                <button onClick={() => setShowQuickProductModal(false)} className="p-3 text-slate-400 hover:bg-white rounded-full transition-all"><X size={28}/></button>
+                <button onClick={() => setShowQuickProductModal(false)} className="p-2 text-slate-400 hover:bg-white rounded-full transition-all"><X size={22}/></button>
              </div>
-             <div className="p-10 space-y-8">
-                <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase ml-1">SKU Name</label><input id="q-prod-name" className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none shadow-inner" placeholder="e.g. Copper Wire" onChange={e => { e.target.value = toTitleCase(e.target.value); }} /></div>
-                <div className="grid grid-cols-2 gap-6">
-                   <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase ml-1">HSN Code</label><input id="q-prod-hsn" className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none uppercase shadow-inner" placeholder="e.g. 8544" onChange={e => { e.target.value = toUpperText(e.target.value); }} /></div>
-                   <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase ml-1">GST Rate (%)</label><input id="q-prod-gst" type="number" className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none shadow-inner" defaultValue={18} /></div>
+             <div className="p-6 space-y-4">
+                <div className="space-y-1.5"><label className="text-[10px] font-black text-slate-400 uppercase ml-1">SKU Name *</label><input id="q-prod-name" className="w-full border-2 border-slate-100 rounded-xl px-4 py-3 text-sm font-bold bg-slate-50 outline-none focus:border-blue-500" placeholder="e.g. Copper Wire" onChange={e => { e.target.value = toTitleCase(e.target.value); }} /></div>
+                <div className="grid grid-cols-3 gap-3">
+                   <div className="space-y-1.5"><label className="text-[10px] font-black text-slate-400 uppercase ml-1">HSN Code</label><input id="q-prod-hsn" className="w-full border-2 border-slate-100 rounded-xl px-3 py-3 text-sm font-bold bg-slate-50 outline-none focus:border-blue-500 uppercase" placeholder="e.g. 8544" onChange={e => { e.target.value = toUpperText(e.target.value); }} /></div>
+                   <div className="space-y-1.5"><label className="text-[10px] font-black text-slate-400 uppercase ml-1">GST %</label><input id="q-prod-gst" type="number" className="w-full border-2 border-slate-100 rounded-xl px-3 py-3 text-sm font-bold bg-slate-50 outline-none focus:border-blue-500" defaultValue={18} /></div>
+                   <div className="space-y-1.5"><label className="text-[10px] font-black text-slate-400 uppercase ml-1">{type === 'SALE' ? 'Sale Rate (₹)' : 'Cost Rate (₹)'}</label><input id="q-prod-rate" type="number" className="w-full border-2 border-slate-100 rounded-xl px-3 py-3 text-sm font-bold bg-slate-50 outline-none focus:border-blue-500" placeholder="0" /></div>
                 </div>
-                <div className="space-y-2">
-                   <label className="text-[10px] font-black text-slate-400 uppercase ml-1">Category</label>
-                   <input id="q-prod-cat" list="cat-list-quick" className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none shadow-inner" placeholder="Select or Type..." onChange={e => { e.target.value = toTitleCase(e.target.value); }} />
+                <div className="space-y-1.5">
+                   <label className="text-[10px] font-black text-slate-400 uppercase ml-1">Category *</label>
+                   <input id="q-prod-cat" list="cat-list-quick" className="w-full border-2 border-slate-100 rounded-xl px-4 py-3 text-sm font-bold bg-slate-50 outline-none focus:border-blue-500" placeholder="Select or Type..." onChange={e => { e.target.value = toTitleCase(e.target.value); }} />
                    <datalist id="cat-list-quick">{data.productCategories.map(c => <option key={c} value={toTitleCase(c)} />)}</datalist>
                 </div>
                 <button onClick={() => {
                   const nameInput = document.getElementById('q-prod-name') as HTMLInputElement;
                   const hsnInput = document.getElementById('q-prod-hsn') as HTMLInputElement;
                   const gstInput = document.getElementById('q-prod-gst') as HTMLInputElement;
+                  const rateInput = document.getElementById('q-prod-rate') as HTMLInputElement;
                   const catInput = document.getElementById('q-prod-cat') as HTMLInputElement;
                   if (!nameInput.value.trim() || !catInput.value.trim()) return;
                   
                   const formattedName = toTitleCase(nameInput.value.trim());
                   const formattedCat = toTitleCase(catInput.value.trim());
+                  const hsnCode = (hsnInput?.value || '').trim().toUpperCase();
+                  const gstRate = Number(gstInput?.value) || 0;
+                  const rateVal = Number(rateInput?.value) || 0;
                   const newCats = data.productCategories.some(c => c.toLowerCase() === formattedCat.toLowerCase()) ? data.productCategories : [...data.productCategories, formattedCat];
-                  const newP: Product = { id: Math.random().toString(36).substr(2, 9), name: formattedName, salePrice: 0, purchasePrice: 0, category: formattedCat, hsn: (hsnInput?.value || '').trim().toUpperCase(), gstRate: Number(gstInput.value), stock: 0, openingStock: 0, minStockAlert: 5, subCategory: '', lastRestockedDate: new Date().toISOString() };
+                  const newP: Product = {
+                    id: Math.random().toString(36).substr(2, 9),
+                    name: formattedName,
+                    salePrice: type === 'SALE' ? rateVal : 0,
+                    purchasePrice: type === 'PURCHASE' ? rateVal : 0,
+                    category: formattedCat,
+                    hsn: hsnCode,
+                    gstRate,
+                    stock: 0,
+                    openingStock: 0,
+                    minStockAlert: 5,
+                    subCategory: '',
+                    lastRestockedDate: new Date().toISOString()
+                  };
                   
                   updateData({ products: [...data.products, newP], productCategories: newCats });
+
+                  // Auto-add the newly created SKU directly into the current voucher
+                  const effectiveGst = gstEnabled ? gstRate : 0;
+                  const gstVal = rateVal * (effectiveGst / 100);
+                  setItems(prev => [...prev, {
+                    productId: newP.id,
+                    productName: newP.name,
+                    quantity: 1,
+                    rate: rateVal,
+                    hsn: hsnCode,
+                    gstRate: effectiveGst,
+                    igst: isIgst ? gstVal : 0,
+                    cgst: isIgst ? 0 : gstVal / 2,
+                    sgst: isIgst ? 0 : gstVal / 2,
+                    amount: rateVal + gstVal,
+                    remarks: ''
+                  }]);
                   setShowQuickProductModal(false);
-                }} className="w-full py-6 bg-slate-900 text-white font-black rounded-3xl shadow-xl uppercase tracking-widest text-[11px] active:scale-95 transition-all">Synchronize SKU</button>
+                }} className="w-full py-4 bg-slate-900 text-white font-black rounded-2xl shadow-xl uppercase tracking-widest text-[11px] active:scale-95 transition-all">Save &amp; Add to Voucher</button>
              </div>
           </div>
         </div>
@@ -1974,8 +2133,14 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
 };
 
 // Internal Quick Party Modal Form Component
-const QuickPartyForm: React.FC<{type: 'CUSTOMER' | 'SUPPLIER', onSave: (p: any) => void}> = ({ type, onSave }) => {
+const QuickPartyForm: React.FC<{
+  type: 'CUSTOMER' | 'SUPPLIER';
+  customers: Customer[];
+  suppliers: Supplier[];
+  onSave: (p: any) => void;
+}> = ({ type, customers, suppliers, onSave }) => {
    const [form, setForm] = useState({ name: '', phone: '', area: '', address: '', gstin: '' });
+   const gstMatch = useMemo(() => findPartyByGstin(form.gstin, customers, suppliers), [form.gstin, customers, suppliers]);
    return (
       <div className="p-10 space-y-8">
         <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-[0.3em] ml-1">Legal Name *</label><input autoFocus className="w-full border-2 border-slate-100 rounded-[1.5rem] p-5 text-base font-bold bg-slate-50 focus:bg-white outline-none transition-all shadow-inner" placeholder="Company Designation" value={form.name} onChange={e => setForm({...form, name: toTitleCase(e.target.value)})} /></div>
@@ -1987,9 +2152,14 @@ const QuickPartyForm: React.FC<{type: 'CUSTOMER' | 'SUPPLIER', onSave: (p: any) 
             <div className="grid grid-cols-1 gap-4">
                 <input className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none shadow-inner" placeholder="Full Address" value={form.address} onChange={e => setForm({...form, address: toTitleCase(e.target.value)})} />
                 <input className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none uppercase shadow-inner" placeholder="GSTIN (Optional)" value={form.gstin} onChange={e => setForm({...form, gstin: toUpperText(e.target.value)})} />
+                {gstMatch.primary && (
+                  <p className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-2.5">
+                    Matches existing account <span className="uppercase">{gstMatch.primary.name}</span> — saving will link to the same unified ledger &amp; net balance.
+                  </p>
+                )}
             </div>
         </div>
-        <button onClick={() => { if(!form.name.trim()) return; onSave({...form, name: toTitleCase(form.name.trim()), area: toTitleCase(form.area.trim()), address: toTitleCase(form.address.trim()), gstin: form.gstin.trim().toUpperCase(), id: Math.random().toString(36).substr(2, 9), outstandingBalance: 0}); }} className="w-full py-6 bg-slate-900 text-white font-black rounded-3xl shadow-xl uppercase tracking-[0.2em] text-[11px] active:scale-95 transition-all">Commit Master Entry</button>
+        <button onClick={() => { if(!form.name.trim()) return; onSave({...form, name: toTitleCase(form.name.trim()), area: toTitleCase(form.area.trim()), address: toTitleCase(form.address.trim()), gstin: normalizeGstin(form.gstin), id: Math.random().toString(36).substr(2, 9), outstandingBalance: 0}); }} className="w-full py-6 bg-slate-900 text-white font-black rounded-3xl shadow-xl uppercase tracking-[0.2em] text-[11px] active:scale-95 transition-all">{gstMatch.primary ? `Link to ${gstMatch.primary.name}` : `Commit ${type === 'CUSTOMER' ? 'Customer' : 'Supplier'} Entry`}</button>
       </div>
    );
 };
