@@ -153,7 +153,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [subType, setSubType] = useState<'TAX_INVOICE' | 'DELIVERY_CHALLAN' | 'PROFORMA_INVOICE'>('TAX_INVOICE');
   const [isIgst, setIsIgst] = useState(false);
   const [bankDetails, setBankDetails] = useState(data.companyProfile.bankDetails || { bankName: '', accNo: '', ifsc: '', branch: '' });
-  const [terms, setTerms] = useState('Goods once sold will not be taken back.\nInterest @18% p.a. if not paid by due date.\nSubject to Mumbai Jurisdiction.');
+  const [terms, setTerms] = useState('Goods once sold will not be taken back.\nInterest @18% p.a. if not paid by due date.\nSubject to Rewari Jurisdiction.');
   const [extraFields, setExtraFields] = useState({ ewayBill: '', vehicleNo: '', poNo: '', customerCare: data.companyProfile.phone });
 
   // Shipping Details State
