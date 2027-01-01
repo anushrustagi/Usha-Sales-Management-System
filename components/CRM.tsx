@@ -10,6 +10,7 @@ import {
   BellRing, Smartphone, FilterX, Star, GripVertical, MoreHorizontal, Clock,
   Printer, ArrowDown, ArrowUp, FileSpreadsheet
 } from 'lucide-react';
+import { findPartyByGstin, isDualGstinParty, normalizeGstin, upsertUnifiedParty } from '../services/partyAccounts';
 
 interface CRMProps {
   data: AppData;
@@ -43,13 +44,15 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
       c.area?.toLowerCase().includes(searchTerm.toLowerCase()) ||
       c.gstin?.toLowerCase().includes(searchTerm.toLowerCase());
     if (searchTerm) return matchesSearch;
-    if (!showSettled) return matchesSearch && c.outstandingBalance > 0;
+    if (!showSettled) return matchesSearch && c.outstandingBalance !== 0;
     return matchesSearch;
   });
 
   const filteredSuppliers = data.suppliers.filter(s => {
     const matchesSearch = s.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
-      s.phone.includes(searchTerm);
+      s.phone.includes(searchTerm) ||
+      s.area?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      s.gstin?.toLowerCase().includes(searchTerm.toLowerCase());
     if (searchTerm) return matchesSearch;
     if (!showSettled) return matchesSearch && s.outstandingBalance !== 0;
     return matchesSearch;
@@ -65,16 +68,14 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
   }, [data.opportunities, searchTerm]);
 
   const handleSaveParty = (party: Customer | Supplier) => {
-    const isSupplier = activeTab === 'SUPPLIERS';
-    const key = isSupplier ? 'suppliers' : 'customers';
-    let updatedList = [...(data[key] as any)];
-    if (editingParty) {
-      const idx = updatedList.findIndex(p => p.id === editingParty.id);
-      updatedList[idx] = { ...party, outstandingBalance: editingParty.outstandingBalance };
-    } else {
-      updatedList.push({ ...party, id: Math.random().toString(36).substr(2, 9), outstandingBalance: 0 });
-    }
-    updateData({ [key]: updatedList });
+    const res = upsertUnifiedParty({
+      customers: data.customers,
+      suppliers: data.suppliers,
+      targetSide: activeTab === 'SUPPLIERS' ? 'SUPPLIER' : 'CUSTOMER',
+      party,
+      editingPartyId: editingParty?.id || null
+    });
+    updateData({ customers: res.customers, suppliers: res.suppliers });
     setShowPartyModal(false);
     setEditingParty(null);
   };
@@ -133,87 +134,79 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
     window.open(`https://wa.me/91${phone}?text=${encoded}`, '_blank');
   };
 
-  // Ledger Logic
+  // Ledger Logic (unified across Sales + Purchases for same ID or GSTIN)
   const ledgerRecords = useMemo(() => {
     if (!historyParty) return [];
-    
-    // 1. Get all invoices for this party
-    const invoices = data.invoices.filter(inv => inv.partyId === historyParty.id);
-    
-    // 2. Get all transactions that mention this party by name in the description
-    // Note: This matches how Payments.tsx posts transactions
-    const transactions = data.transactions.filter(tx => 
-      tx.description.includes(historyParty.name) && 
-      !invoices.some(inv => tx.description.includes(inv.invoiceNo)) // Avoid duplicating invoice payment entries if they exist separately
-    );
+    const historyGstin = normalizeGstin(historyParty.gstin);
+
+    // 1. Get all invoices (both Sales & Purchases) matching party ID or GSTIN
+    const invoices = data.invoices.filter(inv => {
+      if (inv.partyId === historyParty.id) return true;
+      if (historyGstin.length >= 10 && normalizeGstin(inv.partyGstin) === historyGstin) return true;
+      return false;
+    });
+
+    // 2. Get all direct transactions for this party (avoiding duplicating invoice payments)
+    const transactions = data.transactions.filter(tx => {
+      const matchesParty = tx.partyId
+        ? tx.partyId === historyParty.id
+        : tx.description.includes(historyParty.name);
+      if (!matchesParty) return false;
+      return !invoices.some(inv => tx.description.includes(inv.invoiceNo));
+    });
 
     // 3. Map both to a unified ledger structure
     const unified: { date: string, type: 'DEBIT' | 'CREDIT', amount: number, description: string, ref: string, runningBalance: number }[] = [];
 
-    // Invoices are special: The grandTotal is a DEBIT (for sales) or CREDIT (for purchases)
-    // The amountPaid is the opposite.
     invoices.forEach(inv => {
       const isSale = inv.type === 'SALE';
-      // Step A: The Invoice itself (Accrual)
       unified.push({
         date: inv.date,
         type: isSale ? 'DEBIT' : 'CREDIT',
         amount: inv.grandTotal,
-        description: `${isSale ? 'Sale' : 'Purchase'} Invoice #${inv.invoiceNo}`,
+        description: `${isSale ? 'Sale Invoice' : 'Purchase Bill'} #${inv.invoiceNo}`,
         ref: inv.invoiceNo,
         runningBalance: 0
       });
-      // Step B: The Payment made at the time of invoice
       if (inv.amountPaid > 0) {
         unified.push({
           date: inv.date,
           type: isSale ? 'CREDIT' : 'DEBIT',
           amount: inv.amountPaid,
-          description: `Payment [${inv.paymentMode}] against Inv #${inv.invoiceNo}`,
+          description: `Payment [${inv.paymentMode}]${inv.paymentRef ? ` (${inv.paymentRef})` : ''} — ${isSale ? 'Sale' : 'Purchase'} #${inv.invoiceNo}`,
           ref: inv.invoiceNo,
           runningBalance: 0
         });
       }
     });
 
-    // Pure transactions (Direct payments/receipts)
     transactions.forEach(tx => {
       unified.push({
         date: tx.date,
-        type: tx.type, // CREDIT or DEBIT from the transaction object
+        type: tx.type,
         amount: tx.amount,
         description: tx.description,
-        ref: 'TX-' + tx.id.slice(0, 4).toUpperCase(),
+        ref: tx.paymentRef || ('TX-' + tx.id.slice(0, 4).toUpperCase()),
         runningBalance: 0
       });
     });
 
-    // 4. Sort by date ascending to calculate running balance
+    // 4. Sort by date ascending to calculate unified running balance
     unified.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
     let currentBalance = 0;
+    const isCustomerView = activeTab === 'CUSTOMERS';
     const withBalance = unified.map(entry => {
-      // Logic: For a customer, DEBIT increases what they owe, CREDIT decreases it.
-      // In our ledger, we use a single running balance where Positive = Due from Party, Negative = Advance from Party
-      // For Supplier, it's reversed.
-      // To keep it simple for the user, we follow the "Outstanding Balance" logic:
-      // Amount Due increases with Invoice (Sale for Cust, Purchase for Supp), decreases with Payment.
-      
-      const isSaleRelated = activeTab === 'CUSTOMERS';
-      
-      if (isSaleRelated) {
-        // Customer Ledger: Sale is Debit(+), Payment is Credit(-)
+      if (isCustomerView) {
+        // Customer convention: + = Receivable (Dr), - = Payable (Cr)
         if (entry.type === 'DEBIT') currentBalance += entry.amount;
         else currentBalance -= entry.amount;
       } else {
-        // Supplier Ledger: Purchase is Credit(+), Payment is Debit(-)
-        // Wait, to keep consistency with the party detail view: 
-        // Suppliers usually have a balance we OWE them.
+        // Supplier convention: + = Payable (Cr), - = Receivable (Dr)
         if (entry.type === 'CREDIT') currentBalance += entry.amount;
         else currentBalance -= entry.amount;
       }
-
-      return { ...entry, runningBalance: currentBalance };
+      return { ...entry, runningBalance: Math.round(currentBalance * 100) / 100 };
     });
 
     return withBalance.reverse(); // Newest first for the table
@@ -355,20 +348,34 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
         </div>
       ) : activeTab === 'CUSTOMERS' || activeTab === 'SUPPLIERS' ? (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-8 no-print">
-          {(activeTab === 'CUSTOMERS' ? filteredCustomers : filteredSuppliers).map(party => (
-            <div key={party.id} className={`bg-white rounded-[2.5rem] border border-slate-200 shadow-sm hover:shadow-[0_20px_50px_-12px_rgba(0,0,0,0.08)] transition-all group overflow-hidden flex flex-col hover:-translate-y-1 ${party.outstandingBalance > 0 ? 'border-rose-100 ring-2 ring-rose-50' : 'opacity-80 grayscale-[0.3] hover:grayscale-0'}`}>
-              <div className={`p-8 bg-slate-50/50 border-b border-slate-100 flex justify-between items-start ${party.outstandingBalance > 0 ? 'bg-rose-50/30' : ''}`}>
+          {(activeTab === 'CUSTOMERS' ? filteredCustomers : filteredSuppliers).map(party => {
+            const isDual = isDualGstinParty(party, data.customers, data.suppliers);
+            const bal = Number(party.outstandingBalance) || 0;
+            const isSettled = bal === 0;
+            const balLabel = isSettled
+              ? 'Settled'
+              : activeTab === 'CUSTOMERS'
+                ? (bal > 0 ? 'Receivable (Dr)' : 'Payable (Cr)')
+                : (bal > 0 ? 'Payable (Cr)' : 'Receivable (Dr)');
+            return (
+            <div key={party.id} className={`bg-white rounded-[2.5rem] border border-slate-200 shadow-sm hover:shadow-[0_20px_50px_-12px_rgba(0,0,0,0.08)] transition-all group overflow-hidden flex flex-col hover:-translate-y-1 ${bal !== 0 ? 'border-rose-100 ring-2 ring-rose-50' : 'opacity-80 grayscale-[0.3] hover:grayscale-0'}`}>
+              <div className={`p-8 bg-slate-50/50 border-b border-slate-100 flex justify-between items-start ${bal !== 0 ? 'bg-rose-50/30' : ''}`}>
                 <div className="flex items-center gap-5">
-                  <div className={`w-16 h-16 rounded-[1.5rem] flex items-center justify-center font-black text-2xl shadow-inner ${party.outstandingBalance > 0 ? 'bg-rose-100 text-rose-600' : 'bg-slate-200 text-slate-500'}`}>
+                  <div className={`w-16 h-16 rounded-[1.5rem] flex items-center justify-center font-black text-2xl shadow-inner ${bal !== 0 ? 'bg-rose-100 text-rose-600' : 'bg-slate-200 text-slate-500'}`}>
                     {party.name.charAt(0)}
                   </div>
                   <div>
                     <h4 className="font-black text-slate-900 text-lg leading-tight uppercase truncate max-w-[150px]">{party.name}</h4>
                     <div className="flex flex-col gap-1 mt-2">
                        <p className="text-[10px] font-black text-slate-400 uppercase flex items-center gap-1.5 tracking-widest"><Hash size={12}/> {party.gstin || 'B2C'}</p>
-                       {party.outstandingBalance === 0 && (
-                         <span className="text-[8px] font-black uppercase text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-100 w-fit">Settled Account</span>
-                       )}
+                       <div className="flex flex-wrap gap-1">
+                         {isDual && (
+                           <span className="text-[8px] font-black uppercase text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-100 w-fit">Dual A/C · Sales + Purchase</span>
+                         )}
+                         {isSettled && (
+                           <span className="text-[8px] font-black uppercase text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-100 w-fit">Settled Account</span>
+                         )}
+                       </div>
                     </div>
                   </div>
                 </div>
@@ -391,20 +398,21 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
                 </div>
                 <div className="pt-6 border-t border-slate-100 grid grid-cols-2 gap-6">
                   <div>
-                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2">Net Ledger</p>
-                    <p className={`text-lg font-black tracking-tighter tabular-nums ${party.outstandingBalance > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                      ₹{party.outstandingBalance.toLocaleString()}
+                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Net Ledger</p>
+                    <p className={`text-lg font-black tracking-tighter tabular-nums ${bal > 0 ? 'text-rose-600' : bal < 0 ? 'text-indigo-600' : 'text-emerald-600'}`}>
+                      ₹{Math.abs(bal).toLocaleString()}
                     </p>
+                    <p className="text-[9px] font-black uppercase tracking-wider text-slate-400 mt-0.5">{balLabel}</p>
                   </div>
                   <div className="text-right flex flex-col items-end gap-2">
                     <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Engagement</p>
-                    {party.outstandingBalance > 0 ? (
+                    {bal > 0 ? (
                       <button onClick={() => handleSendWhatsApp(party)} className="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl hover:bg-emerald-600 hover:text-white transition-all shadow-sm flex items-center gap-1.5">
                         <Smartphone size={14} /><span className="text-[8px] font-black uppercase tracking-widest">WhatsApp</span>
                       </button>
                     ) : (
                       <div className="p-2.5 bg-slate-50 text-slate-400 rounded-xl border border-slate-100 flex items-center gap-1.5">
-                         <CheckCircle2 size={14} /><span className="text-[8px] font-black uppercase tracking-widest">No Dues</span>
+                         <CheckCircle2 size={14} /><span className="text-[8px] font-black uppercase tracking-widest">{bal < 0 ? 'Net Credit' : 'No Dues'}</span>
                       </div>
                     )}
                   </div>
@@ -414,12 +422,13 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
                 <button onClick={() => setHistoryParty(party)} className="flex-1 py-3.5 text-[10px] font-black text-slate-600 bg-white border border-slate-200 rounded-[1.2rem] hover:bg-slate-900 hover:text-white transition-all flex items-center justify-center gap-3 uppercase tracking-[0.15em] shadow-sm">
                   <History size={16} /> Statement & Ledger
                 </button>
-                <button className={`px-5 py-3.5 rounded-[1.2rem] transition-all shadow-lg active:scale-95 flex items-center justify-center ${party.outstandingBalance > 0 ? 'bg-rose-600 text-white' : 'bg-blue-600 text-white'}`}>
+                <button className={`px-5 py-3.5 rounded-[1.2rem] transition-all shadow-lg active:scale-95 flex items-center justify-center ${bal !== 0 ? 'bg-rose-600 text-white' : 'bg-blue-600 text-white'}`}>
                   <ArrowRightCircle size={20} strokeWidth={3} />
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 
@@ -513,9 +522,13 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
                 <div>
                   <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Current Ledger Exposure</p>
                   <div className="flex items-center gap-3">
-                     <p className={`text-2xl font-black tabular-nums ${historyParty.outstandingBalance > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>₹{historyParty.outstandingBalance.toLocaleString()}</p>
-                     <span className={`px-3 py-1 rounded-full text-[9px] font-black uppercase border ${historyParty.outstandingBalance > 0 ? 'bg-rose-50 border-rose-100 text-rose-600' : 'bg-emerald-50 border-emerald-100 text-emerald-600'}`}>
-                        {activeTab === 'CUSTOMERS' ? (historyParty.outstandingBalance > 0 ? 'Receivable' : 'Advance Cr.') : (historyParty.outstandingBalance > 0 ? 'Payable' : 'Paid Dr.')}
+                     <p className={`text-2xl font-black tabular-nums ${historyParty.outstandingBalance > 0 ? 'text-rose-600' : historyParty.outstandingBalance < 0 ? 'text-indigo-600' : 'text-emerald-600'}`}>₹{Math.abs(historyParty.outstandingBalance).toLocaleString()}</p>
+                     <span className={`px-3 py-1 rounded-full text-[9px] font-black uppercase border ${historyParty.outstandingBalance > 0 ? 'bg-rose-50 border-rose-100 text-rose-600' : historyParty.outstandingBalance < 0 ? 'bg-indigo-50 border-indigo-100 text-indigo-600' : 'bg-emerald-50 border-emerald-100 text-emerald-600'}`}>
+                        {historyParty.outstandingBalance === 0
+                          ? 'Settled'
+                          : activeTab === 'CUSTOMERS'
+                            ? (historyParty.outstandingBalance > 0 ? 'Receivable (Dr)' : 'Payable (Cr)')
+                            : (historyParty.outstandingBalance > 0 ? 'Payable (Cr)' : 'Receivable (Dr)')}
                      </span>
                   </div>
                 </div>
@@ -540,7 +553,7 @@ const CRM: React.FC<CRMProps> = ({ data, updateData, initialFilter }) => {
 
       {/* Modals */}
       {showPartyModal && (
-        <PartyModal party={editingParty} type={activeTab === 'SUPPLIERS' ? 'SUPPLIER' : 'CUSTOMER'} onClose={() => setShowPartyModal(false)} onSave={handleSaveParty} />
+        <PartyModal party={editingParty} type={activeTab === 'SUPPLIERS' ? 'SUPPLIER' : 'CUSTOMER'} customers={data.customers} suppliers={data.suppliers} onClose={() => setShowPartyModal(false)} onSave={handleSaveParty} />
       )}
       {showOppModal && (
         <OppModal opp={editingOpp} customers={data.customers} onClose={() => setShowOppModal(false)} onSave={handleSaveOpp} />
@@ -622,20 +635,43 @@ const OppModal: React.FC<{ opp: Opportunity | null, customers: Customer[], onClo
   );
 };
 
-const PartyModal: React.FC<{ party: Customer | Supplier | null, type: 'CUSTOMER' | 'SUPPLIER', onClose: () => void, onSave: (p: Customer | Supplier) => void }> = ({ party, type, onClose, onSave }) => {
+const PartyModal: React.FC<{
+  party: Customer | Supplier | null;
+  type: 'CUSTOMER' | 'SUPPLIER';
+  customers: Customer[];
+  suppliers: Supplier[];
+  onClose: () => void;
+  onSave: (p: Customer | Supplier) => void;
+}> = ({ party, type, customers, suppliers, onClose, onSave }) => {
   const [formData, setFormData] = useState<any>(party || { id: '', name: '', contactPerson: '', phone: '', address: '', gstin: '', area: '', email: '', remarks: '', outstandingBalance: 0, paymentReminderDate: '' });
+  const gstMatch = useMemo(() => {
+    const match = findPartyByGstin(formData.gstin, customers, suppliers);
+    if (!match.primary) return null;
+    if (party && match.primary.id === party.id) return null;
+    return match.primary;
+  }, [formData.gstin, customers, suppliers, party]);
+
   return (
     <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl z-[160] flex items-center justify-center p-4">
       <div className="bg-white rounded-[3.5rem] w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in border border-white/20">
         <div className="p-10 border-b flex items-center justify-between bg-slate-50/50"><div className="flex items-center gap-5"><div className={`p-4 rounded-[1.5rem] shadow-2xl ${type === 'CUSTOMER' ? 'bg-slate-900 text-white' : 'bg-emerald-600 text-white'}`}><Building2 size={28}/></div><div><h3 className="font-black text-slate-800 text-xl uppercase tracking-tight">{party ? 'Modify Identity' : 'Register New Entity'}</h3><p className="text-[10px] text-slate-400 font-black uppercase tracking-[0.25em]">Registry Management Pass</p></div></div><button onClick={onClose} className="p-4 text-slate-400 hover:bg-white rounded-full transition-all"><X size={32}/></button></div>
-        <div className="p-12 grid grid-cols-1 md:grid-cols-2 gap-10 max-h-[65vh] overflow-y-auto">
+        <div className="p-12 grid grid-cols-1 md:grid-cols-2 gap-8 max-h-[65vh] overflow-y-auto">
           <div className="md:col-span-2 space-y-3"><label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Company / Legal Name *</label><input autoFocus className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 focus:border-blue-500 outline-none" placeholder="Strategic Corp" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} /></div>
           <div className="space-y-3"><label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Primary Phone *</label><input className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none" placeholder="10 Digit Mobile" value={formData.phone} onChange={e => setFormData({...formData, phone: e.target.value})} /></div>
           <div className="space-y-3"><label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Market Area / City</label><input className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none" placeholder="Market / Locality" value={formData.area} onChange={e => setFormData({...formData, area: e.target.value})} /></div>
+          <div className="md:col-span-2 space-y-2">
+            <label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">GSTIN (Tax ID) — Same GSTIN shares one account</label>
+            <input className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold uppercase bg-slate-50 focus:border-indigo-500 outline-none" placeholder="e.g. 07AAAAA0000A1Z5 (Optional)" value={formData.gstin || ''} onChange={e => setFormData({...formData, gstin: e.target.value.toUpperCase()})} />
+            {gstMatch && (
+              <p className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-2.5">
+                Matches existing account <span className="uppercase">{gstMatch.name}</span> — saving will share the same unified ledger &amp; net balance across Sales &amp; Purchases.
+              </p>
+            )}
+          </div>
           <div className="md:col-span-2 border-t pt-8 space-y-6"><div className="flex items-center gap-3"><BellRing size={20} className="text-rose-500" /><h4 className="text-[11px] font-black text-slate-800 uppercase tracking-widest">Payment Collection Reminder</h4></div><div className="grid grid-cols-1 md:grid-cols-2 gap-8"><div className="space-y-3"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Reminder Date</label><input type="date" className="w-full border-2 border-slate-100 rounded-2xl p-4 text-sm font-bold bg-white focus:border-rose-500 outline-none" value={formData.paymentReminderDate || ''} onChange={e => setFormData({...formData, paymentReminderDate: e.target.value})} /></div><div className="flex items-center justify-center p-4 bg-rose-50 border border-rose-100 rounded-2xl text-center"><p className="text-[9px] font-bold text-rose-600 uppercase">Set to trigger alert on Hub.</p></div></div></div>
           <div className="md:col-span-2 space-y-3"><label className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] ml-1">Office Address</label><textarea rows={2} className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none" placeholder="Full address" value={formData.address} onChange={e => setFormData({...formData, address: e.target.value})} /></div>
         </div>
-        <div className="p-10 bg-slate-50 border-t flex justify-end gap-6"><button onClick={onClose} className="px-10 py-5 text-xs font-black text-slate-400 uppercase tracking-[0.25em]">Discard</button><button onClick={() => onSave(formData)} className={`px-16 py-5 text-xs font-black text-white rounded-2xl shadow-2xl transition-all active:scale-95 uppercase tracking-[0.25em] ${type === 'CUSTOMER' ? 'bg-slate-900 shadow-slate-200' : 'bg-emerald-600 shadow-emerald-200'}`}>Commit to Master Registry</button></div>
+        <div className="p-10 bg-slate-50 border-t flex justify-end gap-6"><button onClick={onClose} className="px-10 py-5 text-xs font-black text-slate-400 uppercase tracking-[0.25em]">Discard</button><button onClick={() => onSave({...formData, gstin: normalizeGstin(formData.gstin)})} className={`px-16 py-5 text-xs font-black text-white rounded-2xl shadow-2xl transition-all active:scale-95 uppercase tracking-[0.25em] ${type === 'CUSTOMER' ? 'bg-slate-900 shadow-slate-200' : 'bg-emerald-600 shadow-emerald-200'}`}>{gstMatch ? 'Merge & Share Account' : 'Commit to Master Registry'}</button></div>
       </div>
     </div>
   );

@@ -15,6 +15,13 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { buildWaMeUrl, formatWhatsAppPhone } from '../services/marketingEngine';
+import {
+  applyUnifiedBalanceDelta,
+  findPartyByGstin,
+  getSelectableParties,
+  normalizeGstin,
+  upsertUnifiedParty
+} from '../services/partyAccounts';
 
 interface InvoicingProps {
   data: AppData;
@@ -153,7 +160,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [subType, setSubType] = useState<'TAX_INVOICE' | 'DELIVERY_CHALLAN' | 'PROFORMA_INVOICE'>('TAX_INVOICE');
   const [isIgst, setIsIgst] = useState(false);
   const [bankDetails, setBankDetails] = useState(data.companyProfile.bankDetails || { bankName: '', accNo: '', ifsc: '', branch: '' });
-  const [terms, setTerms] = useState('Goods once sold will not be taken back.\nInterest @18% p.a. if not paid by due date.\nSubject to Mumbai Jurisdiction.');
+  const [terms, setTerms] = useState('Goods once sold will not be taken back.\nInterest @18% p.a. if not paid by due date.\nSubject to Rewari Jurisdiction.');
   const [extraFields, setExtraFields] = useState({ ewayBill: '', vehicleNo: '', poNo: '', customerCare: data.companyProfile.phone });
 
   // Shipping Details State
@@ -175,10 +182,17 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [manualGstin, setManualGstin] = useState('');
 
   const parties = useMemo(() => {
-    return type === 'SALE' ? data.customers : data.suppliers;
+    return getSelectableParties(type, data.customers, data.suppliers);
   }, [data.customers, data.suppliers, type]);
 
   const selectedParty = useMemo(() => parties.find(p => p.id === selectedPartyId), [parties, selectedPartyId]);
+
+  const manualGstinMatch = useMemo(() => {
+    if (selectedPartyId) return null;
+    const norm = normalizeGstin(manualGstin);
+    if (norm.length < 10) return null;
+    return findPartyByGstin(norm, data.customers, data.suppliers).primary || null;
+  }, [selectedPartyId, manualGstin, data.customers, data.suppliers]);
 
   const totals = useMemo(() => {
     const subTotal = items.reduce((acc, curr) => acc + (curr.quantity * curr.rate), 0);
@@ -192,7 +206,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
 
   const enrichInvoice = (inv: Invoice) => {
       if (!inv.partyGstin && inv.partyId && inv.partyId !== 'WALKIN') {
-          const party = (type === 'SALE' ? data.customers : data.suppliers).find(p => p.id === inv.partyId);
+          const party = [...data.customers, ...data.suppliers].find(p => p.id === inv.partyId);
           if (party?.gstin) {
               return { ...inv, partyGstin: party.gstin };
           }
@@ -265,7 +279,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     if (items.length === 0) return alert("Manifest: Add items.");
 
     let updatedProducts = [...data.products];
-    let updatedParties = type === 'SALE' ? [...data.customers] : [...data.suppliers];
+    let updatedCustomers = [...data.customers];
+    let updatedSuppliers = [...data.suppliers];
     let updatedInvoices = [...data.invoices];
     let updatedTransactions = [...data.transactions];
 
@@ -278,23 +293,39 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
             }
         });
         if (editingInvoice.partyId && editingInvoice.partyId !== 'WALKIN') {
-            const pIdx = updatedParties.findIndex(p => p.id === editingInvoice.partyId);
-            if (pIdx > -1) {
-                const oldUnpaid = editingInvoice.grandTotal - editingInvoice.amountPaid;
-                updatedParties[pIdx] = { ...updatedParties[pIdx], outstandingBalance: updatedParties[pIdx].outstandingBalance - oldUnpaid };
-            }
+            const oldUnpaid = editingInvoice.grandTotal - editingInvoice.amountPaid;
+            // Revert impact in terms of net receivable: Sale increased receivable; Purchase decreased receivable
+            const revertDelta = editingInvoice.type === 'SALE' ? -oldUnpaid : oldUnpaid;
+            const revRes = applyUnifiedBalanceDelta({
+              customers: updatedCustomers,
+              suppliers: updatedSuppliers,
+              partyId: editingInvoice.partyId,
+              partyGstin: editingInvoice.partyGstin,
+              deltaReceivable: revertDelta
+            });
+            updatedCustomers = revRes.customers;
+            updatedSuppliers = revRes.suppliers;
         }
         updatedInvoices = updatedInvoices.filter(i => i.id !== editingInvoice.id);
         updatedTransactions = updatedTransactions.filter(t => !t.description.includes(`#${editingInvoice.invoiceNo}`));
     }
 
     const isManual = !selectedPartyId;
-    const partyName = toTitleCase(isManual ? manualName : selectedParty?.name || '');
-    const partyPhone = isManual ? manualPhone : selectedParty?.phone;
-    const partyAddress = (isManual ? manualAddress : selectedParty?.address) ? toTitleCase(isManual ? manualAddress : selectedParty?.address || '') : (isManual ? manualAddress : selectedParty?.address);
-    const partyArea = (isManual ? manualArea : selectedParty?.area) ? toTitleCase(isManual ? manualArea : selectedParty?.area || '') : (isManual ? manualArea : selectedParty?.area);
-    const partySubArea = (isManual ? manualSubArea : selectedParty?.subArea) ? toTitleCase(isManual ? manualSubArea : selectedParty?.subArea || '') : (isManual ? manualSubArea : selectedParty?.subArea);
-    const partyGstin = (isManual ? manualGstin : selectedParty?.gstin)?.toUpperCase();
+    const rawGstin = normalizeGstin(isManual ? manualGstin : selectedParty?.gstin);
+    const gstinMatch = rawGstin.length >= 10 ? findPartyByGstin(rawGstin, updatedCustomers, updatedSuppliers).primary : undefined;
+
+    const effectiveParty = selectedParty || gstinMatch;
+    const effectivePartyId = effectiveParty?.id || 'WALKIN';
+
+    const partyName = toTitleCase(effectiveParty?.name || manualName || '');
+    const partyPhone = isManual ? (manualPhone || effectiveParty?.phone) : selectedParty?.phone;
+    const rawAddr = isManual ? (manualAddress || effectiveParty?.address) : selectedParty?.address;
+    const partyAddress = rawAddr ? toTitleCase(rawAddr) : rawAddr;
+    const rawArea = isManual ? (manualArea || effectiveParty?.area) : selectedParty?.area;
+    const partyArea = rawArea ? toTitleCase(rawArea) : rawArea;
+    const rawSubArea = isManual ? (manualSubArea || effectiveParty?.subArea) : selectedParty?.subArea;
+    const partySubArea = rawSubArea ? toTitleCase(rawSubArea) : rawSubArea;
+    const partyGstin = rawGstin || undefined;
 
     const invoiceId = editingInvoice ? editingInvoice.id : Math.random().toString(36).substr(2, 9);
     const normalizedItems = items.map(it => ({
@@ -305,9 +336,43 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     }));
     
     const normalizedPaymentRef = paymentRef.trim().toUpperCase() || undefined;
+    let finalPartyId = effectivePartyId;
+
+    items.forEach(it => {
+      const pIdx = updatedProducts.findIndex(p => p.id === it.productId);
+      if (pIdx > -1) {
+        const diff = type === 'SALE' ? -it.quantity : it.quantity;
+        updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock + diff };
+      }
+    });
+
+    if (effectivePartyId && effectivePartyId !== 'WALKIN') {
+      const unpaid = totals.grandTotal - amountPaid;
+      const deltaReceivable = type === 'SALE' ? unpaid : -unpaid;
+      const applied = applyUnifiedBalanceDelta({
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers,
+        partyId: effectivePartyId,
+        partyGstin,
+        deltaReceivable,
+        ensureSide: type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER',
+        fallbackProfile: {
+          name: partyName,
+          phone: partyPhone,
+          address: partyAddress,
+          area: partyArea,
+          subArea: partySubArea,
+          gstin: partyGstin
+        }
+      });
+      updatedCustomers = applied.customers;
+      updatedSuppliers = applied.suppliers;
+      finalPartyId = applied.canonicalPartyId;
+    }
+
     const newInvoice: Invoice = {
       id: invoiceId, invoiceNo: invoiceNo.toUpperCase(), date: new Date(invoiceDate).toISOString(), 
-      partyId: selectedPartyId || 'WALKIN',
+      partyId: finalPartyId,
       partyName, partyPhone, partyAddress, partyArea, partySubArea, partyGstin, items: normalizedItems, 
       subTotal: totals.subTotal, totalGst: totals.totalGst, grandTotal: totals.grandTotal,
       amountPaid, type, subType, paymentMode,
@@ -324,24 +389,6 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       shippingDetails: enableShipping ? { name: toTitleCase(shipName), address: toTitleCase(shipAddress), gstin: (shipGstin || '').toUpperCase() } : undefined
     };
 
-    items.forEach(it => {
-      const pIdx = updatedProducts.findIndex(p => p.id === it.productId);
-      if (pIdx > -1) {
-        const diff = type === 'SALE' ? -it.quantity : it.quantity;
-        updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock + diff };
-      }
-    });
-
-    if (selectedPartyId) {
-      const pIdx = updatedParties.findIndex(p => p.id === selectedPartyId);
-      if (pIdx > -1) {
-        updatedParties[pIdx] = { 
-          ...updatedParties[pIdx], 
-          outstandingBalance: (updatedParties[pIdx].outstandingBalance || 0) + (totals.grandTotal - amountPaid) 
-        };
-      }
-    }
-
     updatedInvoices.push(newInvoice);
     updatedInvoices.sort((a, b) => {
       const diff = new Date(a.date).getTime() - new Date(b.date).getTime();
@@ -349,15 +396,15 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       return a.invoiceNo.localeCompare(b.invoiceNo, undefined, { numeric: true });
     });
 
-    if (type === 'SALE' && selectedPartyId) {
-      const pIdx = updatedParties.findIndex(p => p.id === selectedPartyId);
+    if (type === 'SALE' && finalPartyId && finalPartyId !== 'WALKIN') {
+      const pIdx = updatedCustomers.findIndex(p => p.id === finalPartyId);
       if (pIdx > -1) {
         const customerSales = updatedInvoices
-          .filter(i => i.type === 'SALE' && i.partyId === selectedPartyId)
+          .filter(i => i.type === 'SALE' && i.partyId === finalPartyId)
           .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
         const latestSale = customerSales[0];
-        updatedParties[pIdx] = {
-          ...updatedParties[pIdx],
+        updatedCustomers[pIdx] = {
+          ...updatedCustomers[pIdx],
           lastPurchaseDate: latestSale?.date,
           lastPurchasedItem: latestSale?.items?.[0]?.productName
         };
@@ -370,7 +417,11 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       description: `${type} ${subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${invoiceNo} [${paymentMode}${normalizedPaymentRef ? ` • Ref: ${normalizedPaymentRef}` : ''}] — ${partyName}`, 
       amount: amountPaid, 
       type: type === 'SALE' ? 'CREDIT' : 'DEBIT', 
-      category: type === 'SALE' ? 'Sale' : 'Purchase' 
+      category: type === 'SALE' ? 'Sale' : 'Purchase',
+      paymentMode,
+      paymentRef: normalizedPaymentRef,
+      partyId: finalPartyId !== 'WALKIN' ? finalPartyId : undefined,
+      partyName
     });
     updatedTransactions.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
@@ -378,7 +429,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       invoices: updatedInvoices, 
       transactions: updatedTransactions, 
       products: updatedProducts, 
-      [type === 'SALE' ? 'customers' : 'suppliers']: updatedParties 
+      customers: updatedCustomers,
+      suppliers: updatedSuppliers
     });
 
     resetForm();
@@ -430,7 +482,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     if (!confirm("Are you sure? This will revert stock and balances associated with this invoice.")) return;
 
     let updatedProducts = [...data.products];
-    let updatedParties = type === 'SALE' ? [...data.customers] : [...data.suppliers];
+    let updatedCustomers = [...data.customers];
+    let updatedSuppliers = [...data.suppliers];
     let updatedInvoices = [...data.invoices];
     let updatedTransactions = [...data.transactions];
 
@@ -443,25 +496,31 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     });
 
     if (inv.partyId && inv.partyId !== 'WALKIN') {
-        const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
-        if (pIdx > -1) {
-            const unpaid = inv.grandTotal - inv.amountPaid;
-            updatedParties[pIdx] = { ...updatedParties[pIdx], outstandingBalance: updatedParties[pIdx].outstandingBalance - unpaid };
-        }
+        const unpaid = inv.grandTotal - inv.amountPaid;
+        const revertDelta = inv.type === 'SALE' ? -unpaid : unpaid;
+        const revRes = applyUnifiedBalanceDelta({
+          customers: updatedCustomers,
+          suppliers: updatedSuppliers,
+          partyId: inv.partyId,
+          partyGstin: inv.partyGstin,
+          deltaReceivable: revertDelta
+        });
+        updatedCustomers = revRes.customers;
+        updatedSuppliers = revRes.suppliers;
     }
 
     updatedInvoices = updatedInvoices.filter(i => i.id !== inv.id);
     updatedTransactions = updatedTransactions.filter(t => !t.description.includes(`#${inv.invoiceNo}`));
 
     if (type === 'SALE' && inv.partyId && inv.partyId !== 'WALKIN') {
-      const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
+      const pIdx = updatedCustomers.findIndex(p => p.id === inv.partyId);
       if (pIdx > -1) {
         const customerSales = updatedInvoices
           .filter(i => i.type === 'SALE' && i.partyId === inv.partyId)
           .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
         const latestSale = customerSales[0];
-        updatedParties[pIdx] = {
-          ...updatedParties[pIdx],
+        updatedCustomers[pIdx] = {
+          ...updatedCustomers[pIdx],
           lastPurchaseDate: latestSale?.date,
           lastPurchasedItem: latestSale?.items?.[0]?.productName
         };
@@ -472,7 +531,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         invoices: updatedInvoices, 
         transactions: updatedTransactions, 
         products: updatedProducts, 
-        [type === 'SALE' ? 'customers' : 'suppliers']: updatedParties 
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers
     });
   };
 
@@ -493,19 +553,23 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     };
 
     const updatedInvoices = data.invoices.map(i => i.id === inv.id ? updatedInvoice : i);
-    let updatedParties = type === 'SALE' ? [...data.customers] : [...data.suppliers];
+    let updatedCustomers = [...data.customers];
+    let updatedSuppliers = [...data.suppliers];
 
     if (inv.partyId && inv.partyId !== 'WALKIN') {
-      const pIdx = updatedParties.findIndex(p => p.id === inv.partyId);
-      if (pIdx > -1) {
-        const oldUnpaid = inv.grandTotal - inv.amountPaid;
-        const newUnpaid = inv.grandTotal - newAmountPaid;
-        const delta = newUnpaid - oldUnpaid;
-        updatedParties[pIdx] = {
-          ...updatedParties[pIdx],
-          outstandingBalance: (updatedParties[pIdx].outstandingBalance || 0) + delta
-        };
-      }
+      const oldUnpaid = inv.grandTotal - inv.amountPaid;
+      const newUnpaid = inv.grandTotal - newAmountPaid;
+      const unpaidDelta = newUnpaid - oldUnpaid;
+      const deltaReceivable = inv.type === 'SALE' ? unpaidDelta : -unpaidDelta;
+      const applied = applyUnifiedBalanceDelta({
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers,
+        partyId: inv.partyId,
+        partyGstin: inv.partyGstin,
+        deltaReceivable
+      });
+      updatedCustomers = applied.customers;
+      updatedSuppliers = applied.suppliers;
     }
 
     const txDescription = `${inv.type} ${inv.subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${inv.invoiceNo} [${newPaymentMode}${normalizedRef ? ` • Ref: ${normalizedRef}` : ''}] — ${inv.partyName}`;
@@ -515,7 +579,9 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       updatedTransactions[txIdx] = {
         ...updatedTransactions[txIdx],
         amount: newAmountPaid,
-        description: txDescription
+        description: txDescription,
+        paymentMode: newPaymentMode,
+        paymentRef: normalizedRef
       };
     } else {
       updatedTransactions.push({
@@ -524,14 +590,19 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         description: txDescription,
         amount: newAmountPaid,
         type: inv.type === 'SALE' ? 'CREDIT' : 'DEBIT',
-        category: inv.type === 'SALE' ? 'Sale' : 'Purchase'
+        category: inv.type === 'SALE' ? 'Sale' : 'Purchase',
+        paymentMode: newPaymentMode,
+        paymentRef: normalizedRef,
+        partyId: inv.partyId !== 'WALKIN' ? inv.partyId : undefined,
+        partyName: inv.partyName
       });
     }
 
     updateData({
       invoices: updatedInvoices,
       transactions: updatedTransactions,
-      [type === 'SALE' ? 'customers' : 'suppliers']: updatedParties
+      customers: updatedCustomers,
+      suppliers: updatedSuppliers
     });
 
     if (detailInvoice?.id === inv.id) {
@@ -1208,7 +1279,21 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                            <User className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300" size={18} />
                            <select className="w-full border-2 border-slate-100 rounded-2xl p-3.5 pl-11 bg-slate-50 outline-none font-bold text-slate-800 text-xs focus:border-blue-500 transition-all appearance-none" value={selectedPartyId} onChange={e => setSelectedPartyId(e.target.value)}>
                              <option value="">— Walk-in / Manual Entry —</option>
-                             {parties.map(p => <option key={p.id} value={p.id}>{toTitleCase(p.name)} {p.gstin ? `[${p.gstin.toUpperCase()}]` : ''} — Bal: ₹{p.outstandingBalance.toLocaleString()}</option>)}
+                             {parties.map(p => {
+                               const bal = Number(p.outstandingBalance) || 0;
+                               const balLabel = p.isDual
+                                 ? bal === 0
+                                   ? 'Settled'
+                                   : type === 'SALE'
+                                     ? (bal > 0 ? `Dr ₹${bal.toLocaleString()}` : `Cr ₹${Math.abs(bal).toLocaleString()}`)
+                                     : (bal > 0 ? `Cr ₹${bal.toLocaleString()}` : `Dr ₹${Math.abs(bal).toLocaleString()}`)
+                                 : `Bal: ₹${bal.toLocaleString()}`;
+                               return (
+                                 <option key={`${p.id}-${p.isCrossSide ? 'x' : 'a'}`} value={p.id}>
+                                   {toTitleCase(p.name)}{p.gstin ? ` [${p.gstin.toUpperCase()}]` : ''}{p.isDual ? ' • Dual A/C' : ''} — {balLabel}
+                                 </option>
+                               );
+                             })}
                            </select>
                         </div>
                         <button onClick={() => setShowQuickPartyModal(true)} className={`px-5 py-3 ${themeClasses.bg} text-white rounded-2xl shadow-lg flex items-center gap-2 active:scale-95 transition-all shrink-0`} title="Register New Identity"><UserPlus size={18} /></button>
@@ -1240,6 +1325,15 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                       <div className="space-y-1">
                         <label className="text-[9px] font-black uppercase text-slate-400">Tax ID (GSTIN)</label>
                         <input type="text" className="w-full border-2 border-white rounded-xl p-3 text-xs font-bold bg-white outline-none shadow-sm disabled:opacity-50 uppercase" value={!selectedPartyId ? manualGstin : (selectedParty?.gstin || '').toUpperCase()} onChange={e => setManualGstin(toUpperText(e.target.value))} disabled={!!selectedPartyId} placeholder="GSTIN (Optional)" />
+                        {manualGstinMatch && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPartyId(manualGstinMatch.id)}
+                            className="text-[9px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg px-2 py-1 mt-1 inline-flex items-center gap-1 hover:bg-indigo-100 transition-all"
+                          >
+                            Matches {toTitleCase(manualGstinMatch.name)} — Click to link same account
+                          </button>
+                        )}
                       </div>
                       <div className="space-y-1">
                         <label className="text-[9px] font-black uppercase text-slate-400">Full Address</label>
@@ -1936,12 +2030,22 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                 </div>
                 <button onClick={() => setShowQuickPartyModal(false)} className="p-3 text-slate-400 hover:bg-white rounded-full transition-all"><X size={28}/></button>
              </div>
-             <QuickPartyForm type={type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER'} onSave={(p) => {
-                const key = type === 'SALE' ? 'customers' : 'suppliers';
-                updateData({ [key]: [...(data[key] as any), p] });
-                setSelectedPartyId(p.id);
-                setShowQuickPartyModal(false);
-             }} />
+             <QuickPartyForm
+                type={type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER'}
+                customers={data.customers}
+                suppliers={data.suppliers}
+                onSave={(p) => {
+                  const res = upsertUnifiedParty({
+                    customers: data.customers,
+                    suppliers: data.suppliers,
+                    targetSide: type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER',
+                    party: p
+                  });
+                  updateData({ customers: res.customers, suppliers: res.suppliers });
+                  setSelectedPartyId(res.savedParty.id);
+                  setShowQuickPartyModal(false);
+                }}
+             />
           </div>
         </div>
       )}
@@ -2029,8 +2133,14 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
 };
 
 // Internal Quick Party Modal Form Component
-const QuickPartyForm: React.FC<{type: 'CUSTOMER' | 'SUPPLIER', onSave: (p: any) => void}> = ({ type, onSave }) => {
+const QuickPartyForm: React.FC<{
+  type: 'CUSTOMER' | 'SUPPLIER';
+  customers: Customer[];
+  suppliers: Supplier[];
+  onSave: (p: any) => void;
+}> = ({ type, customers, suppliers, onSave }) => {
    const [form, setForm] = useState({ name: '', phone: '', area: '', address: '', gstin: '' });
+   const gstMatch = useMemo(() => findPartyByGstin(form.gstin, customers, suppliers), [form.gstin, customers, suppliers]);
    return (
       <div className="p-10 space-y-8">
         <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-[0.3em] ml-1">Legal Name *</label><input autoFocus className="w-full border-2 border-slate-100 rounded-[1.5rem] p-5 text-base font-bold bg-slate-50 focus:bg-white outline-none transition-all shadow-inner" placeholder="Company Designation" value={form.name} onChange={e => setForm({...form, name: toTitleCase(e.target.value)})} /></div>
@@ -2042,9 +2152,14 @@ const QuickPartyForm: React.FC<{type: 'CUSTOMER' | 'SUPPLIER', onSave: (p: any) 
             <div className="grid grid-cols-1 gap-4">
                 <input className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none shadow-inner" placeholder="Full Address" value={form.address} onChange={e => setForm({...form, address: toTitleCase(e.target.value)})} />
                 <input className="w-full border-2 border-slate-100 rounded-2xl p-5 text-sm font-bold bg-slate-50 outline-none uppercase shadow-inner" placeholder="GSTIN (Optional)" value={form.gstin} onChange={e => setForm({...form, gstin: toUpperText(e.target.value)})} />
+                {gstMatch.primary && (
+                  <p className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-2.5">
+                    Matches existing account <span className="uppercase">{gstMatch.primary.name}</span> — saving will link to the same unified ledger &amp; net balance.
+                  </p>
+                )}
             </div>
         </div>
-        <button onClick={() => { if(!form.name.trim()) return; onSave({...form, name: toTitleCase(form.name.trim()), area: toTitleCase(form.area.trim()), address: toTitleCase(form.address.trim()), gstin: form.gstin.trim().toUpperCase(), id: Math.random().toString(36).substr(2, 9), outstandingBalance: 0}); }} className="w-full py-6 bg-slate-900 text-white font-black rounded-3xl shadow-xl uppercase tracking-[0.2em] text-[11px] active:scale-95 transition-all">Commit Master Entry</button>
+        <button onClick={() => { if(!form.name.trim()) return; onSave({...form, name: toTitleCase(form.name.trim()), area: toTitleCase(form.area.trim()), address: toTitleCase(form.address.trim()), gstin: normalizeGstin(form.gstin), id: Math.random().toString(36).substr(2, 9), outstandingBalance: 0}); }} className="w-full py-6 bg-slate-900 text-white font-black rounded-3xl shadow-xl uppercase tracking-[0.2em] text-[11px] active:scale-95 transition-all">{gstMatch.primary ? `Link to ${gstMatch.primary.name}` : `Commit ${type === 'CUSTOMER' ? 'Customer' : 'Supplier'} Entry`}</button>
       </div>
    );
 };

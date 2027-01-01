@@ -11,6 +11,7 @@ import {
   Edit2, Trash2, RotateCcw, BriefcaseBusiness, MessageCircle
 } from 'lucide-react';
 import { buildWaMeUrl, formatWhatsAppPhone } from '../services/marketingEngine';
+import { applyUnifiedBalanceDelta, isDualGstinParty } from '../services/partyAccounts';
 
 interface PaymentsProps {
   data: AppData;
@@ -147,12 +148,17 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
       if (oldTx) {
         const resolved = resolveTxParty(oldTx);
         if (resolved) {
-          if (resolved.category === 'CUSTOMER') {
-            const idx = updatedCustomers.findIndex(c => c.id === resolved.party.id);
-            if (idx > -1) updatedCustomers[idx] = { ...updatedCustomers[idx], outstandingBalance: updatedCustomers[idx].outstandingBalance + (oldTx.type === 'CREDIT' ? oldTx.amount : -oldTx.amount) };
-          } else if (resolved.category === 'SUPPLIER') {
-            const idx = updatedSuppliers.findIndex(s => s.id === resolved.party.id);
-            if (idx > -1) updatedSuppliers[idx] = { ...updatedSuppliers[idx], outstandingBalance: updatedSuppliers[idx].outstandingBalance + (oldTx.type === 'DEBIT' ? oldTx.amount : -oldTx.amount) };
+          if (resolved.category === 'CUSTOMER' || resolved.category === 'SUPPLIER') {
+            const reverted = applyUnifiedBalanceDelta({
+              customers: updatedCustomers,
+              suppliers: updatedSuppliers,
+              partyId: resolved.party.id,
+              partyGstin: (resolved.party as Customer | Supplier).gstin,
+              // CREDIT reduced net receivable -> revert by adding; DEBIT increased net receivable -> revert by subtracting
+              deltaReceivable: oldTx.type === 'CREDIT' ? oldTx.amount : -oldTx.amount
+            });
+            updatedCustomers = reverted.customers;
+            updatedSuppliers = reverted.suppliers;
           } else {
             const idx = updatedOthers.findIndex(o => o.id === resolved.party.id);
             if (idx > -1) updatedOthers[idx] = { ...updatedOthers[idx], outstandingBalance: updatedOthers[idx].outstandingBalance + (oldTx.type === 'DEBIT' ? oldTx.amount : -oldTx.amount) };
@@ -162,12 +168,17 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     }
 
     // Apply new transaction impact
-    if (partyCategory === 'CUSTOMER') {
-      const idx = updatedCustomers.findIndex(p => p.id === payPartyId);
-      if (idx > -1) updatedCustomers[idx] = { ...updatedCustomers[idx], outstandingBalance: updatedCustomers[idx].outstandingBalance + (payType === 'COLLECT' ? -amountNum : amountNum) };
-    } else if (partyCategory === 'SUPPLIER') {
-      const idx = updatedSuppliers.findIndex(s => s.id === payPartyId);
-      if (idx > -1) updatedSuppliers[idx] = { ...updatedSuppliers[idx], outstandingBalance: updatedSuppliers[idx].outstandingBalance + (payType === 'PAY' ? -amountNum : amountNum) };
+    if (partyCategory === 'CUSTOMER' || partyCategory === 'SUPPLIER') {
+      const applied = applyUnifiedBalanceDelta({
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers,
+        partyId: payPartyId,
+        partyGstin: (party as Customer | Supplier).gstin,
+        // COLLECT (CREDIT) reduces net receivable; PAY (DEBIT) increases net receivable (reduces payable)
+        deltaReceivable: payType === 'COLLECT' ? -amountNum : amountNum
+      });
+      updatedCustomers = applied.customers;
+      updatedSuppliers = applied.suppliers;
     } else {
       const idx = updatedOthers.findIndex(o => o.id === payPartyId);
       if (idx > -1) updatedOthers[idx] = { ...updatedOthers[idx], outstandingBalance: updatedOthers[idx].outstandingBalance - (payType === 'PAY' ? amountNum : -amountNum) };
@@ -235,21 +246,24 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     let updatedSuppliers = [...data.suppliers];
     let updatedOthers = [...data.others];
     
-    const allParties = [...updatedCustomers, ...updatedSuppliers, ...updatedOthers];
-    const party = allParties.find(p => tx.description.includes(p.name));
-    
-    if (party) {
-      if (updatedCustomers.some(c => c.id === party.id)) {
-        const idx = updatedCustomers.findIndex(c => c.id === party.id);
-        updatedCustomers[idx].outstandingBalance += tx.amount; // Revert payment credit
-      } else if (updatedSuppliers.some(s => s.id === party.id)) {
-        const idx = updatedSuppliers.findIndex(s => s.id === party.id);
-        updatedSuppliers[idx].outstandingBalance += tx.amount; // Revert payment debit
+    const resolved = resolveTxParty(tx);
+    if (resolved) {
+      if (resolved.category === 'CUSTOMER' || resolved.category === 'SUPPLIER') {
+        const reverted = applyUnifiedBalanceDelta({
+          customers: updatedCustomers,
+          suppliers: updatedSuppliers,
+          partyId: resolved.party.id,
+          partyGstin: (resolved.party as Customer | Supplier).gstin,
+          deltaReceivable: tx.type === 'CREDIT' ? tx.amount : -tx.amount
+        });
+        updatedCustomers = reverted.customers;
+        updatedSuppliers = reverted.suppliers;
       } else {
-        const idx = updatedOthers.findIndex(o => o.id === party.id);
-        // For staff: Debit reduced balance, Credit increased it. Reverse.
-        const wasPay = tx.type === 'DEBIT';
-        updatedOthers[idx].outstandingBalance += (wasPay ? tx.amount : -tx.amount); 
+        const idx = updatedOthers.findIndex(o => o.id === resolved.party.id);
+        if (idx > -1) {
+          const wasPay = tx.type === 'DEBIT';
+          updatedOthers[idx] = { ...updatedOthers[idx], outstandingBalance: updatedOthers[idx].outstandingBalance + (wasPay ? tx.amount : -tx.amount) };
+        }
       }
     }
 
@@ -428,7 +442,20 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Target Account</label>
                 <select disabled={!!editingTxId} className="w-full border-2 border-slate-100 rounded-xl px-3 py-2.5 text-xs font-bold outline-none focus:border-blue-500 bg-slate-50 disabled:opacity-50" value={payPartyId} onChange={e => setPayPartyId(e.target.value)}>
                   <option value="">Choose Identity...</option>
-                  {parties.map(p => <option key={p.id} value={p.id}>{p.name} [Bal: ₹{p.outstandingBalance.toLocaleString('en-IN')}]</option>)}
+                  {parties.map(p => {
+                    const isDual = partyCategory !== 'OTHER' && isDualGstinParty(p as Customer | Supplier, data.customers, data.suppliers);
+                    const bal = Number(p.outstandingBalance) || 0;
+                    const balText = bal === 0
+                      ? 'Settled'
+                      : partyCategory === 'CUSTOMER'
+                        ? `₹${Math.abs(bal).toLocaleString('en-IN')} ${bal > 0 ? 'Dr' : 'Cr'}`
+                        : `₹${Math.abs(bal).toLocaleString('en-IN')} ${bal > 0 ? 'Cr' : 'Dr'}`;
+                    return (
+                      <option key={p.id} value={p.id}>
+                        {p.name}{isDual ? ' • Dual A/C' : ''} [{balText}]
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
