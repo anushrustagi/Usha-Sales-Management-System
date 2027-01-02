@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { AppData, CompanyProfile } from '../types';
+import { AppData, CompanyProfile, PrintPaperSize } from '../types';
 import {
   LocalBackupEntry,
   AutoBackupSettings,
@@ -12,7 +12,13 @@ import {
   getAutoBackupSettings,
   saveAutoBackupSettings
 } from '../db';
-import { Save, Building2, MapPin, Phone, Mail, FileText, Landmark, Trash2, ShieldCheck, CheckCircle2, Percent, Download, Upload, AlertTriangle, ListFilter, Plus, Tag, Database, Activity, HardDrive, Image as ImageIcon, Camera, X, ShieldEllipsis, ShieldAlert, AlertCircle, BrainCircuit, Eye, EyeOff, Receipt, RotateCcw, Clock } from 'lucide-react';
+import {
+  EncryptedBackupEnvelope,
+  decryptBackupEnvelope,
+  encryptBackupPayload,
+  isEncryptedBackupEnvelope
+} from '../services/cryptoBackup';
+import { Save, Building2, MapPin, Phone, Mail, FileText, Landmark, Trash2, ShieldCheck, CheckCircle2, Percent, Download, Upload, AlertTriangle, ListFilter, Plus, Tag, Database, Activity, HardDrive, Image as ImageIcon, Camera, X, ShieldEllipsis, ShieldAlert, AlertCircle, BrainCircuit, Eye, EyeOff, Receipt, RotateCcw, Clock, Lock, Printer } from 'lucide-react';
 
 interface SettingsProps {
   data: AppData;
@@ -33,6 +39,11 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
   const [backupLabel, setBackupLabel] = useState('');
   const [pendingRestore, setPendingRestore] = useState<{ label: string; createdAt?: string; origin?: string; data: AppData } | null>(null);
   const [pendingDeleteBackup, setPendingDeleteBackup] = useState<LocalBackupEntry | null>(null);
+  const [encryptPassword, setEncryptPassword] = useState('');
+  const [showEncryptPassword, setShowEncryptPassword] = useState(false);
+  const [pendingDecrypt, setPendingDecrypt] = useState<{ filename: string; envelope: EncryptedBackupEnvelope; saveToLocal: boolean } | null>(null);
+  const [decryptPassword, setDecryptPassword] = useState('');
+  const [decryptError, setDecryptError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const localBackupFileRef = useRef<HTMLInputElement>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
@@ -94,6 +105,35 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
     showToast('Backup JSON snapshot downloaded');
   };
 
+  const handleExportEncryptedData = async () => {
+    if (encryptPassword.length < 4) {
+      showToast('Enter a password (min 4 chars) to encrypt backup', 'error');
+      return;
+    }
+    try {
+      const payload = {
+        ...data,
+        backupMeta: {
+          timestamp: new Date().toISOString(),
+          signature: 'USHA_SECURE_VAULT_V1',
+          origin: data.companyProfile?.name || profile.name
+        }
+      };
+      const envelope = await encryptBackupPayload(payload, encryptPassword, data.companyProfile?.name || profile.name);
+      const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `USHA_ENCRYPTED_BACKUP_${new Date().toISOString().split('T')[0]}.usha-enc.json`);
+      link.click();
+      URL.revokeObjectURL(url);
+      setEncryptPassword('');
+      showToast('Encrypted backup downloaded (AES-256)');
+    } catch (err: any) {
+      showToast(err?.message || 'Encryption failed', 'error');
+    }
+  };
+
   const handleSaveLocalBackup = () => {
     const res = saveLocalBackup(data, backupLabel, 'MANUAL');
     if (res.ok && res.backups) {
@@ -105,9 +145,12 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
     }
   };
 
-  const parseBackupFile = (raw: string): { ok: boolean; data?: AppData; origin?: string; timestamp?: string; error?: string } => {
+  const parseBackupFile = (raw: string): { ok: boolean; encrypted?: EncryptedBackupEnvelope; data?: AppData; origin?: string; timestamp?: string; error?: string } => {
     try {
       const json = JSON.parse(raw);
+      if (isEncryptedBackupEnvelope(json)) {
+        return { ok: true, encrypted: json, origin: json.origin, timestamp: json.createdAt };
+      }
       const hasValidSignature = json?.backupMeta?.signature === 'USHA_SECURE_VAULT_V1';
       const { backupMeta, ...candidate } = json || {};
       if (!hasValidSignature && !isValidBackupPayload(candidate)) {
@@ -132,8 +175,18 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
     const reader = new FileReader();
     reader.onload = (e) => {
       const parsed = parseBackupFile(String(e.target?.result || ''));
-      if (!parsed.ok || !parsed.data) {
+      if (!parsed.ok) {
         showToast(parsed.error || 'Invalid backup file.', 'error');
+        return;
+      }
+      if (parsed.encrypted) {
+        setDecryptPassword('');
+        setDecryptError('');
+        setPendingDecrypt({ filename: file.name, envelope: parsed.encrypted, saveToLocal: false });
+        return;
+      }
+      if (!parsed.data) {
+        showToast('Invalid backup file.', 'error');
         return;
       }
       setPendingRestore({
@@ -153,8 +206,18 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
     const reader = new FileReader();
     reader.onload = (e) => {
       const parsed = parseBackupFile(String(e.target?.result || ''));
-      if (!parsed.ok || !parsed.data) {
+      if (!parsed.ok) {
         showToast(parsed.error || 'Invalid backup file.', 'error');
+        return;
+      }
+      if (parsed.encrypted) {
+        setDecryptPassword('');
+        setDecryptError('');
+        setPendingDecrypt({ filename: file.name, envelope: parsed.encrypted, saveToLocal: true });
+        return;
+      }
+      if (!parsed.data) {
+        showToast('Invalid backup file.', 'error');
         return;
       }
       const baseName = file.name.replace(/\.json$/i, '');
@@ -167,6 +230,40 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleConfirmDecrypt = async () => {
+    if (!pendingDecrypt) return;
+    setDecryptError('');
+    try {
+      const rawJson = await decryptBackupEnvelope(pendingDecrypt.envelope, decryptPassword);
+      const parsed = parseBackupFile(rawJson);
+      if (!parsed.ok || !parsed.data) {
+        setDecryptError(parsed.error || 'Decrypted file is not a valid backup.');
+        return;
+      }
+      if (pendingDecrypt.saveToLocal) {
+        const baseName = pendingDecrypt.filename.replace(/(\.usha-enc)?\.json$/i, '');
+        const res = saveLocalBackup(parsed.data, baseName, 'IMPORTED');
+        if (res.ok && res.backups) {
+          setLocalBackups(res.backups);
+          showToast(`Decrypted & added "${baseName}" to Local Backups`);
+        } else {
+          showToast(res.error || 'Could not save decrypted backup locally', 'error');
+        }
+      } else {
+        setPendingRestore({
+          label: `${pendingDecrypt.filename} (Decrypted)`,
+          createdAt: parsed.timestamp || pendingDecrypt.envelope.createdAt,
+          origin: parsed.origin || pendingDecrypt.envelope.origin,
+          data: parsed.data
+        });
+      }
+      setPendingDecrypt(null);
+      setDecryptPassword('');
+    } catch (err: any) {
+      setDecryptError(err?.message || 'Decryption failed.');
+    }
   };
 
   const confirmRestoreBackup = () => {
@@ -269,9 +366,63 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                  <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Bank Name</label><input className="w-full border-2 border-slate-100 rounded-2xl p-4 font-bold bg-slate-50/50 outline-none focus:border-emerald-500" value={profile.bankDetails?.bankName || ''} onChange={e => setProfile({...profile, bankDetails: { ...profile.bankDetails!, bankName: e.target.value }})} /></div>
                  <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Account No</label><input className="w-full border-2 border-slate-100 rounded-2xl p-4 font-bold bg-slate-50/50 outline-none focus:border-emerald-500" value={profile.bankDetails?.accNo || ''} onChange={e => setProfile({...profile, bankDetails: { ...profile.bankDetails!, accNo: e.target.value }})} /></div>
-                 <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">IFSC Code</label><input className="w-full border-2 border-slate-100 rounded-2xl p-4 font-bold bg-slate-50/50 outline-none focus:border-emerald-500" value={profile.bankDetails?.ifsc || ''} onChange={e => setProfile({...profile, bankDetails: { ...profile.bankDetails!, ifsc: e.target.value }})} /></div>
+                 <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">IFSC Code</label><input className="w-full border-2 border-slate-100 rounded-2xl p-4 font-bold bg-slate-50/50 outline-none focus:border-emerald-500" value={profile.bankDetails?.ifsc || ''} onChange={e => setProfile({...profile, bankDetails: { ...profile.bankDetails!, ifsc: e.target.value.toUpperCase() }})} /></div>
                  <div className="space-y-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Branch</label><input className="w-full border-2 border-slate-100 rounded-2xl p-4 font-bold bg-slate-50/50 outline-none focus:border-emerald-500" value={profile.bankDetails?.branch || ''} onChange={e => setProfile({...profile, bankDetails: { ...profile.bankDetails!, branch: e.target.value }})} /></div>
+                 <div className="space-y-2 md:col-span-2"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">UPI ID / VPA (Prints Payment QR on Tax Invoices)</label><input className="w-full border-2 border-slate-100 rounded-2xl p-4 font-bold bg-slate-50/50 outline-none focus:border-emerald-500" placeholder="e.g. ushasales@okhdfcbank" value={profile.bankDetails?.upiId || ''} onChange={e => setProfile({...profile, bankDetails: { ...profile.bankDetails!, upiId: e.target.value.trim() }})} /></div>
               </div>
+           </div>
+
+           <div className="space-y-4 pt-6 border-t border-slate-100">
+             <div className="flex items-center gap-2 text-blue-700"><FileText size={16}/><h4 className="text-[10px] font-black uppercase tracking-widest">Custom Voucher Number Prefixes</h4></div>
+             <p className="text-[10px] font-bold text-slate-400">Numbers stay timestamp-based (e.g. <span className="text-slate-700 font-black">{(profile.invoicePrefixes?.sale || 'SL').toUpperCase()}-123456</span>). Leave blank for defaults.</p>
+             <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+               {([
+                 { key: 'sale', label: 'Sales Invoice', fallback: 'SL' },
+                 { key: 'purchase', label: 'Purchase Bill', fallback: 'PR' },
+                 { key: 'creditNote', label: 'Credit Note', fallback: 'CN' },
+                 { key: 'debitNote', label: 'Debit Note', fallback: 'DN' },
+                 { key: 'proforma', label: 'Proforma Inv.', fallback: 'PI' },
+                 { key: 'challan', label: 'Delivery Challan', fallback: 'DC' }
+               ] as const).map(item => (
+                 <div key={item.key} className="space-y-1.5">
+                   <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest ml-1">{item.label}</label>
+                   <input
+                     className="w-full border-2 border-slate-100 rounded-xl p-3 font-black text-xs uppercase bg-slate-50/50 outline-none focus:border-blue-500"
+                     placeholder={item.fallback}
+                     value={profile.invoicePrefixes?.[item.key] || ''}
+                     onChange={e =>
+                       setProfile({
+                         ...profile,
+                         invoicePrefixes: {
+                           ...(profile.invoicePrefixes || {}),
+                           [item.key]: e.target.value.toUpperCase().replace(/[^A-Z0-9/_-]/g, '')
+                         }
+                       })
+                     }
+                   />
+                 </div>
+               ))}
+             </div>
+           </div>
+
+           <div className="space-y-3 pt-6 border-t border-slate-100">
+             <div className="flex items-center gap-2 text-slate-700"><Printer size={16}/><h4 className="text-[10px] font-black uppercase tracking-widest">Default Print Paper Size</h4></div>
+             <div className="grid grid-cols-3 gap-3 max-w-md">
+               {([
+                 { id: 'A4', label: 'A4 Standard' },
+                 { id: 'A5', label: 'A5 Half-Sheet' },
+                 { id: 'THERMAL', label: '3" Thermal (80mm)' }
+               ] as { id: PrintPaperSize; label: string }[]).map(sz => (
+                 <button
+                   key={sz.id}
+                   type="button"
+                   onClick={() => setProfile({ ...profile, defaultPrintSize: sz.id })}
+                   className={`py-3 px-3 rounded-2xl text-[10px] font-black uppercase tracking-wider border-2 transition-all ${(profile.defaultPrintSize || 'A4') === sz.id ? 'bg-slate-900 text-white border-slate-900 shadow-lg' : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}
+                 >
+                   {sz.label}
+                 </button>
+               ))}
+             </div>
            </div>
         </div>
       </div>
@@ -340,20 +491,39 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
         </div>
         <div className="p-10 space-y-8">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-            <div className="p-8 rounded-3xl border-2 border-dashed border-slate-100 bg-slate-50/30 space-y-6">
-              <div className="flex items-center gap-4 mb-2">
-                 <ShieldCheck className="text-indigo-600" size={24} />
-                 <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">1. Export JSON Backup</h4>
+            <div className="p-8 rounded-3xl border-2 border-dashed border-slate-100 bg-slate-50/30 space-y-5">
+              <div className="flex items-center gap-4 mb-1">
+                 <Lock className="text-indigo-600" size={24} />
+                 <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">1. Export Encrypted / Plain Backup</h4>
               </div>
-              <p className="text-xs text-slate-500 font-bold leading-relaxed">Download your entire business ledger as a JSON file to keep safely on your device.</p>
-              <button onClick={handleExportData} className="w-full py-4 bg-indigo-600 text-white font-black text-[10px] rounded-2xl hover:bg-indigo-700 transition-all uppercase tracking-[0.2em] flex items-center justify-center gap-3 shadow-xl shadow-indigo-100"><Download size={18} /> Create Snapshot</button>
+              <p className="text-xs text-slate-500 font-bold leading-relaxed">Download an AES-256 password-encrypted backup (`.usha-enc.json`) or a standard JSON snapshot.</p>
+              <div className="relative">
+                <input
+                  type={showEncryptPassword ? 'text' : 'password'}
+                  value={encryptPassword}
+                  onChange={e => setEncryptPassword(e.target.value)}
+                  placeholder="Backup password (min 4 chars)..."
+                  className="w-full border-2 border-slate-200 rounded-xl px-4 py-2.5 pr-10 text-xs font-bold bg-white outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowEncryptPassword(p => !p)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-indigo-600"
+                >
+                  {showEncryptPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button onClick={handleExportEncryptedData} className="py-3.5 bg-indigo-600 text-white font-black text-[10px] rounded-2xl hover:bg-indigo-700 transition-all uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg shadow-indigo-100"><Lock size={15} /> Encrypted</button>
+                <button onClick={handleExportData} className="py-3.5 bg-white border border-slate-200 text-slate-700 font-black text-[10px] rounded-2xl hover:bg-slate-100 transition-all uppercase tracking-wider flex items-center justify-center gap-2"><Download size={15} /> Plain JSON</button>
+              </div>
             </div>
             <div className="p-8 rounded-3xl border-2 border-dashed border-slate-100 bg-slate-50/30 space-y-6">
               <div className="flex items-center gap-4 mb-2">
                  <Database className="text-emerald-600" size={24} />
                  <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">2. Restore From File</h4>
               </div>
-              <p className="text-xs text-slate-500 font-bold leading-relaxed">Restore directly from a previously exported or local JSON backup file. A safety backup is created automatically.</p>
+              <p className="text-xs text-slate-500 font-bold leading-relaxed">Restore directly from a plain or encrypted (`.usha-enc.json`) backup file. A safety snapshot is created automatically before restoring.</p>
               <input type="file" ref={fileInputRef} onChange={handleImportData} accept=".json" className="hidden" />
               <button onClick={() => fileInputRef.current?.click()} className="w-full py-4 bg-emerald-600 text-white font-black text-[10px] rounded-2xl hover:bg-emerald-700 transition-all uppercase tracking-[0.2em] flex items-center justify-center gap-3 shadow-xl shadow-emerald-100"><Upload size={18} /> Import Snapshot</button>
             </div>
@@ -582,6 +752,38 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData }) => {
               <div className="grid grid-cols-1 gap-3 w-full pt-2">
                 <button onClick={confirmDeleteLocalBackup} className="w-full py-4 bg-rose-600 text-white font-black text-xs rounded-2xl uppercase tracking-widest shadow-xl hover:bg-rose-700 transition-all">Delete Backup</button>
                 <button onClick={() => setPendingDeleteBackup(null)} className="w-full py-4 bg-slate-100 text-slate-500 font-black text-xs rounded-2xl uppercase tracking-widest hover:bg-slate-200 transition-all">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Decrypt Encrypted Backup Modal */}
+      {pendingDecrypt && (
+        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-xl z-[550] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[3rem] w-full max-w-md shadow-2xl overflow-hidden animate-in zoom-in duration-300 border border-white/20">
+            <div className="p-10 flex flex-col items-center text-center space-y-5">
+              <div className="p-5 bg-indigo-100 text-indigo-600 rounded-[2rem]">
+                <Lock size={36} />
+              </div>
+              <div className="space-y-1.5">
+                <h3 className="font-black text-slate-900 text-xl uppercase tracking-tight">Unlock Encrypted Backup</h3>
+                <p className="text-slate-500 text-xs font-bold">{pendingDecrypt.filename}</p>
+              </div>
+              <div className="w-full space-y-2 text-left">
+                <input
+                  autoFocus
+                  type="password"
+                  value={decryptPassword}
+                  onChange={e => setDecryptPassword(e.target.value)}
+                  onKeyDown={e => e.key === 'Enter' && handleConfirmDecrypt()}
+                  placeholder="Enter backup password..."
+                  className="w-full border-2 border-slate-200 rounded-2xl p-4 text-sm font-bold outline-none focus:border-indigo-500"
+                />
+                {decryptError && <p className="text-xs font-bold text-rose-600 ml-1">{decryptError}</p>}
+              </div>
+              <div className="grid grid-cols-1 gap-3 w-full pt-2">
+                <button onClick={handleConfirmDecrypt} className="w-full py-4 bg-indigo-600 text-white font-black text-xs rounded-2xl uppercase tracking-widest shadow-xl hover:bg-indigo-700 transition-all">Decrypt &amp; Continue</button>
+                <button onClick={() => { setPendingDecrypt(null); setDecryptPassword(''); setDecryptError(''); }} className="w-full py-4 bg-slate-100 text-slate-500 font-black text-xs rounded-2xl uppercase tracking-widest hover:bg-slate-200 transition-all">Cancel</button>
               </div>
             </div>
           </div>

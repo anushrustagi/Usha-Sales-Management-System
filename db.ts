@@ -130,7 +130,8 @@ const initialData: AppData = {
   followUpMilestones: defaultMilestones,
   seasonalCampaigns: [],
   marketingLogs: [],
-  marketingSettings: defaultMarketingSettings
+  marketingSettings: defaultMarketingSettings,
+  pdcEntries: []
 };
 
 export const loadData = (): AppData => {
@@ -164,6 +165,7 @@ export const sanitizeData = (parsed: any): AppData => {
     if (!parsed.seasonalCampaigns) parsed.seasonalCampaigns = [];
     if (!parsed.marketingLogs) parsed.marketingLogs = [];
     if (!parsed.marketingSettings) parsed.marketingSettings = defaultMarketingSettings;
+    if (!Array.isArray(parsed.pdcEntries)) parsed.pdcEntries = [];
     
     // Ensure products have a lastRestockedDate for ageing analysis
     parsed.products = parsed.products.map((p: any) => ({

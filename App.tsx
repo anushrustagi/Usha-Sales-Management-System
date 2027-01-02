@@ -70,7 +70,7 @@ const App: React.FC = () => {
               invoices: desktopData.invoices || [],
               transactions: desktopData.transactions || []
             });
-            setData(rec.changed ? { ...desktopData, customers: rec.customers, suppliers: rec.suppliers, invoices: rec.invoices, transactions: rec.transactions } : desktopData);
+            setData(rec.changed ? { ...desktopData, pdcEntries: desktopData.pdcEntries || [], customers: rec.customers, suppliers: rec.suppliers, invoices: rec.invoices, transactions: rec.transactions } : { ...desktopData, pdcEntries: desktopData.pdcEntries || [] });
           }
         } catch (e) {
           console.error("Desktop Load Error:", e);
@@ -88,19 +88,56 @@ const App: React.FC = () => {
     return () => window.removeEventListener('pywebviewready', initDesktopData);
   }, []);
 
-  // Hotkeys & Global Actions
+  // Hotkeys & Tally-Style Global Actions
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setShowCommandPalette(prev => !prev);
+        return;
       }
-      if (e.altKey && e.key.toLowerCase() === 'n') navigateTo(ViewType.SALES);
-      if (e.altKey && e.key.toLowerCase() === 'd') navigateTo(ViewType.DASHBOARD);
-      if (e.altKey && e.key.toLowerCase() === 'p') navigateTo(ViewType.PLANNER);
-      if (e.altKey && e.key.toLowerCase() === 'b') navigateTo(ViewType.BRAIN);
-      if (e.altKey && e.key.toLowerCase() === 'l') setIsAuthenticated(false);
-      if (e.key === 'Escape') setShowCommandPalette(false);
+      if (e.key === 'Escape') {
+        setShowCommandPalette(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      // Tally Function Keys (skip when typing inside inputs)
+      if (!isEditing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === 'F5' || e.key === 'F6') {
+          e.preventDefault();
+          navigateTo(ViewType.PAYMENTS);
+          return;
+        }
+        if (e.key === 'F8') {
+          e.preventDefault();
+          navigateTo(ViewType.SALES);
+          return;
+        }
+        if (e.key === 'F9') {
+          e.preventDefault();
+          navigateTo(ViewType.PURCHASES);
+          return;
+        }
+      }
+
+      if (e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'c') { e.preventDefault(); setShowCommandPalette(true); }
+        else if (k === 'a') { e.preventDefault(); navigateTo(ViewType.ACCOUNTING); }
+        else if (k === 'i') { e.preventDefault(); navigateTo(ViewType.INVENTORY); }
+        else if (k === 'n') { e.preventDefault(); navigateTo(ViewType.SALES); }
+        else if (k === 'd') { e.preventDefault(); navigateTo(ViewType.DASHBOARD); }
+        else if (k === 'p') { e.preventDefault(); navigateTo(ViewType.PLANNER); }
+        else if (k === 'b') { e.preventDefault(); navigateTo(ViewType.BRAIN); }
+        else if (k === 'l') { e.preventDefault(); setIsAuthenticated(false); }
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -228,7 +265,7 @@ const App: React.FC = () => {
   } : { customers: [], products: [] };
 
   return (
-    <div className="flex h-full w-full bg-slate-50 overflow-hidden fixed inset-0 font-sans">
+    <div className="flex h-full w-full bg-slate-50 overflow-hidden fixed inset-0 font-sans print:static print:block print:h-auto print:w-full print:overflow-visible print:bg-white">
       <Sidebar 
         activeView={activeView} 
         setActiveView={(v) => navigateTo(v, null)} 
@@ -239,7 +276,7 @@ const App: React.FC = () => {
         logout={() => setIsAuthenticated(false)}
       />
       
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative print:block print:overflow-visible print:static print:w-full">
         <Header 
           activeView={activeView} 
           setActiveView={(v) => navigateTo(v, null)} 
@@ -248,15 +285,15 @@ const App: React.FC = () => {
           data={data}
           onSearchClick={() => setShowCommandPalette(true)}
         />
-        <main className="flex-1 overflow-y-auto p-4 md:p-8">
-          <div className="max-w-[1600px] mx-auto">
+        <main className="flex-1 overflow-y-auto p-4 md:p-8 print:block print:overflow-visible print:p-0 print:m-0">
+          <div className="max-w-[1600px] mx-auto print:max-w-none print:m-0 print:p-0">
             {renderContent()}
           </div>
         </main>
 
         {/* Smart Command Palette */}
         {showCommandPalette && (
-          <div className="fixed inset-0 z-[1000] flex items-start justify-center pt-20 px-4">
+          <div className="fixed inset-0 z-[1000] flex items-start justify-center pt-20 px-4 no-print print:hidden">
              <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setShowCommandPalette(false)}></div>
              <div className="bg-white w-full max-w-2xl rounded-3xl shadow-2xl overflow-hidden animate-in fade-in slide-in-from-top-4 duration-300 relative z-10 border border-slate-200">
                 <div className="p-6 border-b border-slate-100 flex items-center gap-4">
@@ -275,11 +312,14 @@ const App: React.FC = () => {
                 <div className="max-h-[400px] overflow-y-auto p-2">
                    {cmdQuery.length <= 1 ? (
                      <div className="p-4 space-y-4">
-                        <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Navigation Shortcuts</p>
+                        <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Tally Navigation Shortcuts</p>
                         <div className="grid grid-cols-2 gap-2">
-                           <CommandBtn icon={<Calculator size={18}/>} label="Create Sales Invoice" onClick={() => navigateTo(ViewType.SALES)} />
-                           <CommandBtn icon={<Package size={18}/>} label="Inventory Health" onClick={() => navigateTo(ViewType.INVENTORY)} />
-                           <CommandBtn icon={<User size={18}/>} label="Customer Directory" onClick={() => navigateTo(ViewType.CRM)} />
+                           <CommandBtn icon={<Calculator size={18}/>} label="Sales Voucher" kbd="F8" onClick={() => navigateTo(ViewType.SALES)} />
+                           <CommandBtn icon={<Calculator size={18}/>} label="Purchase Voucher" kbd="F9" onClick={() => navigateTo(ViewType.PURCHASES)} />
+                           <CommandBtn icon={<Command size={18}/>} label="Payments / Receipt / Contra" kbd="F5/F6" onClick={() => navigateTo(ViewType.PAYMENTS)} />
+                           <CommandBtn icon={<Calculator size={18}/>} label="Accounts & GST Reports" kbd="Alt+A" onClick={() => navigateTo(ViewType.ACCOUNTING)} />
+                           <CommandBtn icon={<Package size={18}/>} label="Inventory & Stock Summary" kbd="Alt+I" onClick={() => navigateTo(ViewType.INVENTORY)} />
+                           <CommandBtn icon={<User size={18}/>} label="Party Directory" kbd="Alt+C" onClick={() => navigateTo(ViewType.CRM)} />
                         </div>
                      </div>
                    ) : (
@@ -347,10 +387,13 @@ const App: React.FC = () => {
   );
 };
 
-const CommandBtn = ({ icon, label, onClick }: { icon: React.ReactNode, label: string, onClick: () => void }) => (
-  <button onClick={onClick} className="flex items-center gap-3 p-4 hover:bg-slate-50 rounded-2xl border border-slate-100 transition-all text-left group">
-     <div className="p-2 bg-slate-100 rounded-xl text-slate-500 group-hover:bg-blue-600 group-hover:text-white transition-all">{icon}</div>
-     <span className="text-xs font-black text-slate-600 uppercase tracking-tight">{label}</span>
+const CommandBtn = ({ icon, label, kbd, onClick }: { icon: React.ReactNode, label: string, kbd?: string, onClick: () => void }) => (
+  <button onClick={onClick} className="flex items-center justify-between gap-2 p-3.5 hover:bg-slate-50 rounded-2xl border border-slate-100 transition-all text-left group">
+     <div className="flex items-center gap-3 min-w-0">
+       <div className="p-2 bg-slate-100 rounded-xl text-slate-500 group-hover:bg-blue-600 group-hover:text-white transition-all shrink-0">{icon}</div>
+       <span className="text-xs font-black text-slate-600 uppercase tracking-tight truncate">{label}</span>
+     </div>
+     {kbd && <span className="px-2 py-0.5 bg-slate-100 text-slate-400 rounded text-[9px] font-black shrink-0">{kbd}</span>}
   </button>
 );
 

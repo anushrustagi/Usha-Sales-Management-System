@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { AppData, Invoice, InvoiceItem, Product, Transaction, Customer, Supplier, ViewType } from '../types';
+import { AppData, Invoice, InvoiceItem, Product, Transaction, Customer, Supplier, ViewType, PrintPaperSize } from '../types';
 import { 
   Plus, Trash2, Save, Calculator, X, Zap, MapPin, Phone, History, User, 
   Truck, Eye, PackagePlus, Search as SearchIcon, Printer, IndianRupee, 
@@ -22,6 +22,14 @@ import {
   normalizeGstin,
   upsertUnifiedParty
 } from '../services/partyAccounts';
+import {
+  generateUpiQrDataUrl,
+  generateVoucherNumber,
+  getPaymentTxTypeForInvoice,
+  getReceivableDeltaForInvoice,
+  getStockDeltaForInvoice,
+  getSubTypeLabel
+} from '../services/tallyEngine';
 
 interface InvoicingProps {
   data: AppData;
@@ -137,9 +145,12 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [logStatusFilter, setLogStatusFilter] = useState<'ALL' | 'PAID' | 'PARTIAL' | 'DUE'>('ALL');
   const [logModeFilter, setLogModeFilter] = useState<'ALL' | 'CASH' | 'UPI' | 'BANK' | 'CHEQUE'>('ALL');
   const [printCopyPreset, setPrintCopyPreset] = useState<'ORIGINAL' | 'DUPLICATE' | 'TRIPLICATE'>('ORIGINAL');
+  const [printPaperSize, setPrintPaperSize] = useState<PrintPaperSize>(data.companyProfile.defaultPrintSize || 'A4');
   const [items, setItems] = useState<InvoiceItem[]>([]);
   const [selectedPartyId, setSelectedPartyId] = useState('');
-  const [invoiceNo, setInvoiceNo] = useState(`${type === 'SALE' ? 'SL' : 'PR'}-${Date.now().toString().slice(-6)}`);
+  const [invoiceNo, setInvoiceNo] = useState(() =>
+    generateVoucherNumber(type, 'TAX_INVOICE', data.companyProfile.invoicePrefixes)
+  );
   const [paymentMode, setPaymentMode] = useState<Invoice['paymentMode']>('CASH');
   const [paymentRef, setPaymentRef] = useState('');
   const [gstEnabled, setGstEnabled] = useState(true);
@@ -157,9 +168,13 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   
   // Enhanced Fields State - Initialize with defaults from profile
-  const [subType, setSubType] = useState<'TAX_INVOICE' | 'DELIVERY_CHALLAN' | 'PROFORMA_INVOICE'>('TAX_INVOICE');
+  const [subType, setSubType] = useState<'TAX_INVOICE' | 'DELIVERY_CHALLAN' | 'PROFORMA_INVOICE' | 'CREDIT_NOTE' | 'DEBIT_NOTE'>('TAX_INVOICE');
+  const [againstInvoiceNo, setAgainstInvoiceNo] = useState('');
+  const [upiQrUrl, setUpiQrUrl] = useState<string | null>(null);
   const [isIgst, setIsIgst] = useState(false);
-  const [bankDetails, setBankDetails] = useState(data.companyProfile.bankDetails || { bankName: '', accNo: '', ifsc: '', branch: '' });
+  const [bankDetails, setBankDetails] = useState<{ bankName: string; accNo: string; ifsc: string; branch: string; upiId?: string }>(
+    data.companyProfile.bankDetails || { bankName: '', accNo: '', ifsc: '', branch: '', upiId: '' }
+  );
   const [terms, setTerms] = useState('Goods once sold will not be taken back.\nInterest @18% p.a. if not paid by due date.\nSubject to Rewari Jurisdiction.');
   const [extraFields, setExtraFields] = useState({ ewayBill: '', vehicleNo: '', poNo: '', customerCare: data.companyProfile.phone });
 
@@ -214,7 +229,23 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       return inv;
   };
 
-  const handlePrint = (invoice: Invoice | null) => {
+  const lastVoucherForType = useMemo(() => {
+    return data.invoices
+      .filter(inv => inv.type === type)
+      .slice()
+      .sort((a, b) => (new Date(b.date).getTime() || 0) - (new Date(a.date).getTime() || 0))[0] || null;
+  }, [data.invoices, type]);
+
+  const printPresetShort = printCopyPreset === 'ORIGINAL' ? 'Orig.' : printCopyPreset === 'DUPLICATE' ? 'Dup.' : 'Trip.';
+
+  const cyclePrintPreset = () => {
+    setPrintCopyPreset(prev =>
+      prev === 'ORIGINAL' ? 'DUPLICATE' : prev === 'DUPLICATE' ? 'TRIPLICATE' : 'ORIGINAL'
+    );
+  };
+
+  const handlePrint = (invoice: Invoice | null, presetOverride?: 'ORIGINAL' | 'DUPLICATE' | 'TRIPLICATE') => {
+    if (presetOverride) setPrintCopyPreset(presetOverride);
     const invoiceToView = invoice ? enrichInvoice(invoice) : {
         id: 'PREVIEW', invoiceNo, date: invoiceDate, partyId: selectedPartyId || 'WALKIN',
         partyName: selectedParty?.name || manualName || 'Walk-in Customer',
@@ -233,8 +264,54 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     };
 
     setViewingInvoice(invoiceToView);
-    setTimeout(() => window.print(), 100);
+    const triggerPrint = () => {
+      requestAnimationFrame(() => {
+        setTimeout(() => window.print(), 120);
+      });
+    };
+    const upiId = invoiceToView.bankDetails?.upiId || data.companyProfile.bankDetails?.upiId || '';
+    const qrAmount = Math.max(0, (Number(invoiceToView.grandTotal) || 0) - (Number(invoiceToView.amountPaid) || 0)) || Number(invoiceToView.grandTotal) || 0;
+    if (upiId && invoiceToView.type === 'SALE' && invoiceToView.subType !== 'CREDIT_NOTE') {
+      generateUpiQrDataUrl({
+        upiId,
+        payeeName: data.companyProfile.name,
+        amount: qrAmount,
+        note: `Inv ${invoiceToView.invoiceNo}`
+      }).then(url => {
+        setUpiQrUrl(url);
+        triggerPrint();
+      }).catch(() => {
+        setUpiQrUrl(null);
+        triggerPrint();
+      });
+    } else {
+      setUpiQrUrl(null);
+      triggerPrint();
+    }
   };
+
+  useEffect(() => {
+    if (!viewingInvoice) {
+      setUpiQrUrl(null);
+      return;
+    }
+    const upiId = viewingInvoice.bankDetails?.upiId || data.companyProfile.bankDetails?.upiId || '';
+    if (!upiId || viewingInvoice.type !== 'SALE' || viewingInvoice.subType === 'CREDIT_NOTE') {
+      setUpiQrUrl(null);
+      return;
+    }
+    const qrAmount = Math.max(0, (Number(viewingInvoice.grandTotal) || 0) - (Number(viewingInvoice.amountPaid) || 0)) || Number(viewingInvoice.grandTotal) || 0;
+    let cancelled = false;
+    generateUpiQrDataUrl({
+      upiId,
+      payeeName: data.companyProfile.name,
+      amount: qrAmount,
+      note: `Inv ${viewingInvoice.invoiceNo}`
+    }).then(url => {
+      if (!cancelled) setUpiQrUrl(url);
+    });
+    return () => { cancelled = true; };
+  }, [viewingInvoice, data.companyProfile.bankDetails?.upiId, data.companyProfile.name]);
 
   const handleDownloadPdf = (invoice: Invoice) => {
     const html2pdf = (window as any).html2pdf;
@@ -250,12 +327,20 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     setTimeout(() => {
       const element = document.getElementById('printable-invoice-content');
       if (element) {
+        const isThermal = printPaperSize === 'THERMAL';
+        const isA5 = printPaperSize === 'A5';
+        const canvasWidth = isThermal ? 302 : isA5 ? 559 : 794;
+        const jsPdfFormat: string | [number, number] = isThermal
+          ? [80, Math.max(120, Math.ceil((element.scrollHeight / canvasWidth) * 80) + 10)]
+          : isA5
+            ? 'a5'
+            : 'a4';
         const opt = {
           margin: 0,
-          filename: `${invoice.subType}_${invoice.invoiceNo}.pdf`,
+          filename: `${invoice.subType || 'TAX_INVOICE'}_${invoice.invoiceNo}_${printPaperSize}.pdf`,
           image: { type: 'jpeg', quality: 0.98 },
-          html2canvas: { scale: 2, useCORS: true, scrollY: 0, logging: false, width: 794 },
-          jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
+          html2canvas: { scale: 2, useCORS: true, scrollY: 0, logging: false, width: canvasWidth },
+          jsPDF: { unit: 'mm', format: jsPdfFormat, orientation: 'portrait' }
         };
         
         html2pdf().set(opt).from(element).save().then(() => {
@@ -288,23 +373,23 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         editingInvoice.items.forEach(item => {
             const pIdx = updatedProducts.findIndex(p => p.id === item.productId);
             if (pIdx > -1) {
-                const diff = type === 'SALE' ? item.quantity : -item.quantity;
-                updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock + diff };
+                const oldDelta = getStockDeltaForInvoice(editingInvoice, item.quantity);
+                updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock - oldDelta };
             }
         });
         if (editingInvoice.partyId && editingInvoice.partyId !== 'WALKIN') {
-            const oldUnpaid = editingInvoice.grandTotal - editingInvoice.amountPaid;
-            // Revert impact in terms of net receivable: Sale increased receivable; Purchase decreased receivable
-            const revertDelta = editingInvoice.type === 'SALE' ? -oldUnpaid : oldUnpaid;
-            const revRes = applyUnifiedBalanceDelta({
-              customers: updatedCustomers,
-              suppliers: updatedSuppliers,
-              partyId: editingInvoice.partyId,
-              partyGstin: editingInvoice.partyGstin,
-              deltaReceivable: revertDelta
-            });
-            updatedCustomers = revRes.customers;
-            updatedSuppliers = revRes.suppliers;
+            const revertDelta = -getReceivableDeltaForInvoice(editingInvoice);
+            if (revertDelta !== 0) {
+              const revRes = applyUnifiedBalanceDelta({
+                customers: updatedCustomers,
+                suppliers: updatedSuppliers,
+                partyId: editingInvoice.partyId,
+                partyGstin: editingInvoice.partyGstin,
+                deltaReceivable: revertDelta
+              });
+              updatedCustomers = revRes.customers;
+              updatedSuppliers = revRes.suppliers;
+            }
         }
         updatedInvoices = updatedInvoices.filter(i => i.id !== editingInvoice.id);
         updatedTransactions = updatedTransactions.filter(t => !t.description.includes(`#${editingInvoice.invoiceNo}`));
@@ -341,33 +426,39 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     items.forEach(it => {
       const pIdx = updatedProducts.findIndex(p => p.id === it.productId);
       if (pIdx > -1) {
-        const diff = type === 'SALE' ? -it.quantity : it.quantity;
+        const diff = getStockDeltaForInvoice({ type, subType }, it.quantity);
         updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock + diff };
       }
     });
 
     if (effectivePartyId && effectivePartyId !== 'WALKIN') {
-      const unpaid = totals.grandTotal - amountPaid;
-      const deltaReceivable = type === 'SALE' ? unpaid : -unpaid;
-      const applied = applyUnifiedBalanceDelta({
-        customers: updatedCustomers,
-        suppliers: updatedSuppliers,
-        partyId: effectivePartyId,
-        partyGstin,
-        deltaReceivable,
-        ensureSide: type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER',
-        fallbackProfile: {
-          name: partyName,
-          phone: partyPhone,
-          address: partyAddress,
-          area: partyArea,
-          subArea: partySubArea,
-          gstin: partyGstin
-        }
+      const deltaReceivable = getReceivableDeltaForInvoice({
+        type,
+        subType,
+        grandTotal: totals.grandTotal,
+        amountPaid
       });
-      updatedCustomers = applied.customers;
-      updatedSuppliers = applied.suppliers;
-      finalPartyId = applied.canonicalPartyId;
+      if (deltaReceivable !== 0) {
+        const applied = applyUnifiedBalanceDelta({
+          customers: updatedCustomers,
+          suppliers: updatedSuppliers,
+          partyId: effectivePartyId,
+          partyGstin,
+          deltaReceivable,
+          ensureSide: type === 'SALE' ? 'CUSTOMER' : 'SUPPLIER',
+          fallbackProfile: {
+            name: partyName,
+            phone: partyPhone,
+            address: partyAddress,
+            area: partyArea,
+            subArea: partySubArea,
+            gstin: partyGstin
+          }
+        });
+        updatedCustomers = applied.customers;
+        updatedSuppliers = applied.suppliers;
+        finalPartyId = applied.canonicalPartyId;
+      }
     }
 
     const newInvoice: Invoice = {
@@ -376,6 +467,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       partyName, partyPhone, partyAddress, partyArea, partySubArea, partyGstin, items: normalizedItems, 
       subTotal: totals.subTotal, totalGst: totals.totalGst, grandTotal: totals.grandTotal,
       amountPaid, type, subType, paymentMode,
+      againstInvoiceNo: againstInvoiceNo.trim().toUpperCase() || undefined,
       paymentRef: normalizedPaymentRef,
       isIgst, roundOff: totals.roundOff,
       discount, extraCharges,
@@ -383,7 +475,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         ...bankDetails,
         bankName: toTitleCase(bankDetails.bankName || ''),
         ifsc: (bankDetails.ifsc || '').toUpperCase(),
-        branch: toTitleCase(bankDetails.branch || '')
+        branch: toTitleCase(bankDetails.branch || ''),
+        upiId: (bankDetails.upiId || '').trim() || undefined
       },
       terms, extraFields,
       shippingDetails: enableShipping ? { name: toTitleCase(shipName), address: toTitleCase(shipAddress), gstin: (shipGstin || '').toUpperCase() } : undefined
@@ -396,11 +489,11 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       return a.invoiceNo.localeCompare(b.invoiceNo, undefined, { numeric: true });
     });
 
-    if (type === 'SALE' && finalPartyId && finalPartyId !== 'WALKIN') {
+    if (type === 'SALE' && subType !== 'CREDIT_NOTE' && subType !== 'PROFORMA_INVOICE' && finalPartyId && finalPartyId !== 'WALKIN') {
       const pIdx = updatedCustomers.findIndex(p => p.id === finalPartyId);
       if (pIdx > -1) {
         const customerSales = updatedInvoices
-          .filter(i => i.type === 'SALE' && i.partyId === finalPartyId)
+          .filter(i => i.type === 'SALE' && i.subType !== 'CREDIT_NOTE' && i.subType !== 'PROFORMA_INVOICE' && i.partyId === finalPartyId)
           .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
         const latestSale = customerSales[0];
         updatedCustomers[pIdx] = {
@@ -411,19 +504,24 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
       }
     }
 
-    updatedTransactions.push({ 
-      id: Math.random().toString(36).substr(2, 9), 
-      date: newInvoice.date, 
-      description: `${type} ${subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${invoiceNo} [${paymentMode}${normalizedPaymentRef ? ` • Ref: ${normalizedPaymentRef}` : ''}] — ${partyName}`, 
-      amount: amountPaid, 
-      type: type === 'SALE' ? 'CREDIT' : 'DEBIT', 
-      category: type === 'SALE' ? 'Sale' : 'Purchase',
-      paymentMode,
-      paymentRef: normalizedPaymentRef,
-      partyId: finalPartyId !== 'WALKIN' ? finalPartyId : undefined,
-      partyName
-    });
-    updatedTransactions.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    if (subType !== 'PROFORMA_INVOICE') {
+      const txTag = subType === 'DELIVERY_CHALLAN' ? '(Challan) ' : subType === 'CREDIT_NOTE' ? '(Credit Note / Return) ' : subType === 'DEBIT_NOTE' ? '(Debit Note / Return) ' : '';
+      const txType = getPaymentTxTypeForInvoice({ type, subType });
+      updatedTransactions.push({ 
+        id: Math.random().toString(36).substr(2, 9), 
+        date: newInvoice.date, 
+        description: `${type} ${txTag}#${invoiceNo} [${paymentMode}${normalizedPaymentRef ? ` • Ref: ${normalizedPaymentRef}` : ''}] — ${partyName}`, 
+        amount: amountPaid, 
+        type: txType, 
+        category: subType === 'CREDIT_NOTE' ? 'Sales Return' : subType === 'DEBIT_NOTE' ? 'Purchase Return' : (type === 'SALE' ? 'Sale' : 'Purchase'),
+        voucherType: txType === 'CREDIT' ? 'RECEIPT' : 'PAYMENT',
+        paymentMode,
+        paymentRef: normalizedPaymentRef,
+        partyId: finalPartyId !== 'WALKIN' ? finalPartyId : undefined,
+        partyName
+      });
+      updatedTransactions.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    }
 
     updateData({ 
       invoices: updatedInvoices, 
@@ -448,6 +546,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     setDiscount(inv.discount || 0);
     setExtraCharges(inv.extraCharges || 0);
     setSubType(inv.subType || 'TAX_INVOICE');
+    setAgainstInvoiceNo(inv.againstInvoiceNo || '');
     setIsIgst(inv.isIgst || false);
     if(inv.bankDetails) setBankDetails(inv.bankDetails);
     if(inv.terms) setTerms(inv.terms);
@@ -490,23 +589,24 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     inv.items.forEach(item => {
         const pIdx = updatedProducts.findIndex(p => p.id === item.productId);
         if (pIdx > -1) {
-            const diff = type === 'SALE' ? item.quantity : -item.quantity;
-            updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock + diff };
+            const oldDelta = getStockDeltaForInvoice(inv, item.quantity);
+            updatedProducts[pIdx] = { ...updatedProducts[pIdx], stock: updatedProducts[pIdx].stock - oldDelta };
         }
     });
 
     if (inv.partyId && inv.partyId !== 'WALKIN') {
-        const unpaid = inv.grandTotal - inv.amountPaid;
-        const revertDelta = inv.type === 'SALE' ? -unpaid : unpaid;
-        const revRes = applyUnifiedBalanceDelta({
-          customers: updatedCustomers,
-          suppliers: updatedSuppliers,
-          partyId: inv.partyId,
-          partyGstin: inv.partyGstin,
-          deltaReceivable: revertDelta
-        });
-        updatedCustomers = revRes.customers;
-        updatedSuppliers = revRes.suppliers;
+        const revertDelta = -getReceivableDeltaForInvoice(inv);
+        if (revertDelta !== 0) {
+          const revRes = applyUnifiedBalanceDelta({
+            customers: updatedCustomers,
+            suppliers: updatedSuppliers,
+            partyId: inv.partyId,
+            partyGstin: inv.partyGstin,
+            deltaReceivable: revertDelta
+          });
+          updatedCustomers = revRes.customers;
+          updatedSuppliers = revRes.suppliers;
+        }
     }
 
     updatedInvoices = updatedInvoices.filter(i => i.id !== inv.id);
@@ -557,22 +657,25 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     let updatedSuppliers = [...data.suppliers];
 
     if (inv.partyId && inv.partyId !== 'WALKIN') {
-      const oldUnpaid = inv.grandTotal - inv.amountPaid;
-      const newUnpaid = inv.grandTotal - newAmountPaid;
-      const unpaidDelta = newUnpaid - oldUnpaid;
-      const deltaReceivable = inv.type === 'SALE' ? unpaidDelta : -unpaidDelta;
-      const applied = applyUnifiedBalanceDelta({
-        customers: updatedCustomers,
-        suppliers: updatedSuppliers,
-        partyId: inv.partyId,
-        partyGstin: inv.partyGstin,
-        deltaReceivable
-      });
-      updatedCustomers = applied.customers;
-      updatedSuppliers = applied.suppliers;
+      const oldDelta = getReceivableDeltaForInvoice(inv);
+      const newDelta = getReceivableDeltaForInvoice(updatedInvoice);
+      const deltaReceivable = newDelta - oldDelta;
+      if (deltaReceivable !== 0) {
+        const applied = applyUnifiedBalanceDelta({
+          customers: updatedCustomers,
+          suppliers: updatedSuppliers,
+          partyId: inv.partyId,
+          partyGstin: inv.partyGstin,
+          deltaReceivable
+        });
+        updatedCustomers = applied.customers;
+        updatedSuppliers = applied.suppliers;
+      }
     }
 
-    const txDescription = `${inv.type} ${inv.subType === 'DELIVERY_CHALLAN' ? '(Challan)' : ''} #${inv.invoiceNo} [${newPaymentMode}${normalizedRef ? ` • Ref: ${normalizedRef}` : ''}] — ${inv.partyName}`;
+    const txTag = inv.subType === 'DELIVERY_CHALLAN' ? '(Challan) ' : inv.subType === 'CREDIT_NOTE' ? '(Credit Note / Return) ' : inv.subType === 'DEBIT_NOTE' ? '(Debit Note / Return) ' : '';
+    const txType = getPaymentTxTypeForInvoice(inv);
+    const txDescription = `${inv.type} ${txTag}#${inv.invoiceNo} [${newPaymentMode}${normalizedRef ? ` • Ref: ${normalizedRef}` : ''}] — ${inv.partyName}`;
     let updatedTransactions = [...data.transactions];
     const txIdx = updatedTransactions.findIndex(t => t.description.includes(`#${inv.invoiceNo}`));
     if (txIdx > -1) {
@@ -580,17 +683,18 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         ...updatedTransactions[txIdx],
         amount: newAmountPaid,
         description: txDescription,
+        type: txType,
         paymentMode: newPaymentMode,
         paymentRef: normalizedRef
       };
-    } else {
+    } else if (inv.subType !== 'PROFORMA_INVOICE') {
       updatedTransactions.push({
         id: Math.random().toString(36).substr(2, 9),
         date: inv.date,
         description: txDescription,
         amount: newAmountPaid,
-        type: inv.type === 'SALE' ? 'CREDIT' : 'DEBIT',
-        category: inv.type === 'SALE' ? 'Sale' : 'Purchase',
+        type: txType,
+        category: inv.subType === 'CREDIT_NOTE' ? 'Sales Return' : inv.subType === 'DEBIT_NOTE' ? 'Purchase Return' : (inv.type === 'SALE' ? 'Sale' : 'Purchase'),
         paymentMode: newPaymentMode,
         paymentRef: normalizedRef,
         partyId: inv.partyId !== 'WALKIN' ? inv.partyId : undefined,
@@ -614,12 +718,12 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const resetForm = () => {
     setItems([]); setSelectedPartyId(''); setAmountPaid(0); setPaymentMode('CASH'); setPaymentRef(''); setDiscount(0); setExtraCharges(0); setViewingInvoice(null); setEditingInvoice(null);
     setManualName(''); setManualPhone(''); setManualArea(''); setManualSubArea(''); setManualAddress(''); setManualGstin('');
-    setInvoiceNo(`${type === 'SALE' ? 'SL' : 'PR'}-${Date.now().toString().slice(-6)}`);
-    setSubType('TAX_INVOICE'); setIsIgst(false);
+    setInvoiceNo(generateVoucherNumber(type, 'TAX_INVOICE', data.companyProfile.invoicePrefixes));
+    setSubType('TAX_INVOICE'); setAgainstInvoiceNo(''); setIsIgst(false);
     // Shipping reset
     setEnableShipping(false); setShipName(''); setShipAddress(''); setShipGstin('');
     // Reset to defaults from profile
-    setBankDetails(data.companyProfile.bankDetails || { bankName: '', accNo: '', ifsc: '', branch: '' });
+    setBankDetails(data.companyProfile.bankDetails || { bankName: '', accNo: '', ifsc: '', branch: '', upiId: '' });
     setExtraFields({ ewayBill: '', vehicleNo: '', poNo: '', customerCare: data.companyProfile.phone });
   };
 
@@ -669,6 +773,18 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     }
   }, [isIgst]);
 
+  // Tally-style Ctrl+S quick save on New Voucher screen
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && activeTab === 'NEW') {
+        e.preventDefault();
+        handleSaveInvoice();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   const saveBankAsDefault = () => {
     if(confirm("Set these bank details as the permanent default for future invoices?")) {
         const updatedProfile = { ...data.companyProfile, bankDetails };
@@ -691,14 +807,16 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const handleDuplicateInvoice = (inv: Invoice) => {
     setEditingInvoice(null);
     setItems(inv.items.map(it => ({ ...it })));
-    setInvoiceNo(`${type === 'SALE' ? 'SL' : 'PR'}-${Date.now().toString().slice(-6)}`);
+    const nextSubType = inv.subType || 'TAX_INVOICE';
+    setInvoiceNo(generateVoucherNumber(type, nextSubType, data.companyProfile.invoicePrefixes));
     setInvoiceDate(new Date().toISOString().split('T')[0]);
     setPaymentMode(inv.paymentMode || 'CASH');
     setPaymentRef('');
     setAmountPaid(0);
     setDiscount(inv.discount || 0);
     setExtraCharges(inv.extraCharges || 0);
-    setSubType(inv.subType || 'TAX_INVOICE');
+    setSubType(nextSubType);
+    setAgainstInvoiceNo('');
     setIsIgst(inv.isIgst || false);
     if (inv.bankDetails) setBankDetails({ ...inv.bankDetails });
     if (inv.terms) setTerms(inv.terms);
@@ -725,6 +843,47 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
     } else {
       setSelectedPartyId(inv.partyId);
     }
+    setDetailInvoice(null);
+    setActiveTab('NEW');
+  };
+
+  const handleConvertToTaxInvoice = (inv: Invoice) => {
+    setEditingInvoice(null);
+    setItems(inv.items.map(it => ({ ...it })));
+    setInvoiceNo(generateVoucherNumber(type, 'TAX_INVOICE', data.companyProfile.invoicePrefixes));
+    setInvoiceDate(new Date().toISOString().split('T')[0]);
+    setPaymentMode(inv.paymentMode || 'CASH');
+    setPaymentRef('');
+    setAmountPaid(0);
+    setDiscount(inv.discount || 0);
+    setExtraCharges(inv.extraCharges || 0);
+    setSubType('TAX_INVOICE');
+    setAgainstInvoiceNo(inv.invoiceNo);
+    setIsIgst(inv.isIgst || false);
+    if (inv.bankDetails) setBankDetails({ ...inv.bankDetails });
+    if (inv.terms) setTerms(inv.terms);
+    if (inv.extraFields) setExtraFields({ ...inv.extraFields });
+    if (inv.shippingDetails) {
+      setEnableShipping(true);
+      setShipName(inv.shippingDetails.name);
+      setShipAddress(inv.shippingDetails.address);
+      setShipGstin(inv.shippingDetails.gstin || '');
+    } else {
+      setEnableShipping(false);
+      setShipName(''); setShipAddress(''); setShipGstin('');
+    }
+    if (inv.partyId === 'WALKIN') {
+      setSelectedPartyId('');
+      setManualName(inv.partyName || '');
+      setManualPhone(inv.partyPhone || '');
+      setManualAddress(inv.partyAddress || '');
+      setManualArea(inv.partyArea || '');
+      setManualSubArea(inv.partySubArea || '');
+      setManualGstin(inv.partyGstin || '');
+    } else {
+      setSelectedPartyId(inv.partyId);
+    }
+    setDetailInvoice(null);
     setActiveTab('NEW');
   };
 
@@ -844,13 +1003,71 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
   const hasActiveLogFilters = Boolean(logSearch || logDateFrom || logDateTo || logStatusFilter !== 'ALL' || logModeFilter !== 'ALL');
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 print:space-y-0">
       <style>{`
         @media print {
           header, footer, nav, aside, .no-print { display: none !important; }
-          body { background: white !important; margin: 0 !important; padding: 0 !important; width: 210mm; }
-          #root, main { display: block !important; height: auto !important; overflow: visible !important; }
-          #printable-invoice-content { display: block !important; padding: 15mm !important; }
+          @page {
+            size: ${printPaperSize === 'THERMAL' ? '80mm auto' : printPaperSize === 'A5' ? 'A5 portrait' : 'A4 portrait'};
+            margin: 0;
+          }
+          html, body, #root, main {
+            display: block !important;
+            position: static !important;
+            background: #ffffff !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            overflow: visible !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          .print-invoice-portal {
+            display: block !important;
+            position: static !important;
+            inset: auto !important;
+            width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            overflow: visible !important;
+            background: #ffffff !important;
+            z-index: auto !important;
+          }
+          #printable-invoice-content {
+            display: block !important;
+            position: static !important;
+            width: 100% !important;
+            max-width: ${printPaperSize === 'THERMAL' ? '80mm' : printPaperSize === 'A5' ? '148mm' : '210mm'} !important;
+            height: auto !important;
+            min-height: 0 !important;
+            margin: 0 auto !important;
+            padding: 0 !important;
+            box-sizing: border-box !important;
+            overflow: visible !important;
+            background: #ffffff !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          #printable-invoice-content * {
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          #printable-invoice-content table {
+            border-collapse: collapse;
+            page-break-inside: auto;
+          }
+          #printable-invoice-content thead {
+            display: table-header-group;
+          }
+          #printable-invoice-content tr,
+          #printable-invoice-content .print-avoid-break {
+            break-inside: avoid !important;
+            page-break-inside: avoid !important;
+          }
         }
       `}</style>
       
@@ -863,50 +1080,139 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
         </div>
       )}
 
-      {/* Hidden Container for PDF Capture */}
+      {/* Hidden Container for Print & PDF Capture */}
       {viewingInvoice && (
-        <div className={`fixed top-0 left-0 bg-white z-[4000] overflow-hidden ${isGeneratingPdf ? 'w-[210mm] min-h-[297mm] block' : 'hidden'}`}>
-           <div id="printable-invoice-content" className="bg-white text-slate-900 w-full h-full relative flex flex-col font-sans">
-                <div className="p-[10mm] h-full flex flex-col">
+        <div className={`print-invoice-portal fixed top-0 left-0 bg-white z-[4000] overflow-hidden ${isGeneratingPdf ? (printPaperSize === 'THERMAL' ? 'w-[80mm] block' : printPaperSize === 'A5' ? 'w-[148mm] min-h-[210mm] block' : 'w-[210mm] min-h-[297mm] block') : 'hidden'}`}>
+           <div id="printable-invoice-content" className="bg-white text-slate-900 w-full relative flex flex-col font-sans box-border">
+             {printPaperSize === 'THERMAL' ? (
+               <div className="w-full text-[10px] leading-snug font-mono text-black p-1 space-y-2">
+                 <div className="text-center border-b border-dashed border-black pb-2">
+                   <p className="font-black text-sm uppercase tracking-tight">{data.companyProfile.name}</p>
+                   {data.companyProfile.tagline && <p className="text-[8px] uppercase">{data.companyProfile.tagline}</p>}
+                   <p className="text-[9px]">{data.companyProfile.address}</p>
+                   <p className="text-[9px] font-bold">Ph: {data.companyProfile.phone}</p>
+                   {data.companyProfile.gstin && <p className="text-[9px] font-bold">GSTIN: {data.companyProfile.gstin}</p>}
+                 </div>
+
+                 <div className="text-center border-b border-dashed border-black pb-1.5">
+                   <p className="font-black uppercase text-[10px]">{getSubTypeLabel(viewingInvoice.subType)}</p>
+                   <p className="text-[8px] uppercase">
+                     {printCopyPreset === 'ORIGINAL' ? 'Original for Recipient' : printCopyPreset === 'DUPLICATE' ? 'Duplicate Copy' : 'Triplicate Copy'}
+                   </p>
+                 </div>
+
+                 <div className="text-[9px] space-y-0.5 border-b border-dashed border-black pb-1.5">
+                   <div className="flex justify-between">
+                     <span className="font-bold">No: {viewingInvoice.invoiceNo}</span>
+                     <span>{new Date(viewingInvoice.date).toLocaleDateString('en-IN')}</span>
+                   </div>
+                   <p className="font-bold uppercase">Party: {viewingInvoice.partyName}</p>
+                   {viewingInvoice.partyPhone && <p>Ph: {viewingInvoice.partyPhone}</p>}
+                   {viewingInvoice.partyGstin && <p>GSTIN: {viewingInvoice.partyGstin}</p>}
+                 </div>
+
+                 <table className="w-full text-[9px] border-b border-dashed border-black">
+                   <thead>
+                     <tr className="border-b border-black">
+                       <th className="text-left py-1">Item</th>
+                       <th className="text-right py-1 w-8">Qty</th>
+                       <th className="text-right py-1 w-12">Rate</th>
+                       <th className="text-right py-1 w-14">Amt</th>
+                     </tr>
+                   </thead>
+                   <tbody>
+                     {viewingInvoice.items.map((it, idx) => (
+                       <tr key={idx} className="align-top">
+                         <td className="py-1 pr-1">
+                           <div className="font-bold">{it.productName}</div>
+                           {it.hsn && <div className="text-[7px]">HSN:{it.hsn} GST:{it.gstRate}%</div>}
+                         </td>
+                         <td className="text-right py-1">{it.quantity}</td>
+                         <td className="text-right py-1">{it.rate}</td>
+                         <td className="text-right py-1 font-bold">{(it.quantity * it.rate).toFixed(0)}</td>
+                       </tr>
+                     ))}
+                   </tbody>
+                 </table>
+
+                 <div className="text-[9px] space-y-0.5 border-b border-dashed border-black pb-1.5">
+                   <div className="flex justify-between"><span>Sub Total</span><span>₹{viewingInvoice.subTotal.toFixed(2)}</span></div>
+                   <div className="flex justify-between"><span>Total GST</span><span>₹{viewingInvoice.totalGst.toFixed(2)}</span></div>
+                   {viewingInvoice.discount ? <div className="flex justify-between"><span>Discount</span><span>-₹{viewingInvoice.discount.toFixed(2)}</span></div> : null}
+                   {viewingInvoice.extraCharges ? <div className="flex justify-between"><span>Charges</span><span>+₹{viewingInvoice.extraCharges.toFixed(2)}</span></div> : null}
+                   <div className="flex justify-between text-xs font-black border-t border-black pt-1 mt-1">
+                     <span>TOTAL</span>
+                     <span>₹{viewingInvoice.grandTotal.toLocaleString('en-IN')}</span>
+                   </div>
+                 </div>
+
+                 <div className="text-[9px] space-y-0.5">
+                   <div className="flex justify-between">
+                     <span>Paid ({viewingInvoice.paymentMode})</span>
+                     <span>₹{viewingInvoice.amountPaid.toLocaleString('en-IN')}</span>
+                   </div>
+                   {viewingInvoice.paymentRef && <p>Ref: {viewingInvoice.paymentRef}</p>}
+                   {viewingInvoice.grandTotal - viewingInvoice.amountPaid > 0 && (
+                     <div className="flex justify-between font-black">
+                       <span>Balance Due</span>
+                       <span>₹{(viewingInvoice.grandTotal - viewingInvoice.amountPaid).toLocaleString('en-IN')}</span>
+                     </div>
+                   )}
+                 </div>
+
+                 {upiQrUrl && (
+                   <div className="text-center pt-2 border-t border-dashed border-black">
+                     <img src={upiQrUrl} alt="UPI QR" className="w-24 h-24 mx-auto" />
+                     <p className="text-[8px] font-bold mt-0.5">Scan to Pay via UPI</p>
+                   </div>
+                 )}
+
+                 <p className="text-center text-[8px] pt-2 border-t border-dashed border-black">
+                   Thank you for your business!
+                 </p>
+               </div>
+             ) : (
+                <div className={`${printPaperSize === 'A5' ? 'p-[6mm] text-[10px] min-h-[192mm]' : 'p-[10mm] min-h-[275mm]'} box-border w-full flex flex-col`}>
                     
                     {/* Header */}
-                    <div className="flex justify-between items-start mb-8">
-                        <div className="flex items-center gap-4">
+                    <div className={`flex justify-between items-start gap-4 ${printPaperSize === 'A5' ? 'mb-4' : 'mb-7'}`}>
+                        <div className={`flex items-center ${printPaperSize === 'A5' ? 'gap-2.5' : 'gap-4'} min-w-0`}>
                             {data.companyProfile.logo ? (
-                                <img src={data.companyProfile.logo} className="w-16 h-16 object-contain" alt="Logo" />
+                                <img src={data.companyProfile.logo} className={`${printPaperSize === 'A5' ? 'w-11 h-11' : 'w-16 h-16'} object-contain shrink-0`} alt="Logo" />
                             ) : (
-                                <div className="w-16 h-16 bg-blue-600 rounded-full flex items-center justify-center text-white font-black text-2xl">
+                                <div className={`${printPaperSize === 'A5' ? 'w-11 h-11 text-lg' : 'w-16 h-16 text-2xl'} bg-blue-600 rounded-full flex items-center justify-center text-white font-black shrink-0`}>
                                     {data.companyProfile.name.charAt(0)}
                                 </div>
                             )}
-                            <div>
-                                <h1 className="text-2xl font-black uppercase text-slate-900 tracking-tight leading-none">{data.companyProfile.name}</h1>
-                                <p className="text-xs font-bold text-slate-500 uppercase tracking-widest mt-1">{data.companyProfile.tagline || 'Business Management'}</p>
-                                <p className="text-[10px] font-bold text-slate-400 uppercase mt-1">GSTIN: {data.companyProfile.gstin}</p>
+                            <div className="min-w-0">
+                                <h1 className={`${printPaperSize === 'A5' ? 'text-base' : 'text-2xl'} font-black uppercase text-slate-900 tracking-tight leading-none`}>{data.companyProfile.name}</h1>
+                                <p className={`${printPaperSize === 'A5' ? 'text-[9px]' : 'text-xs'} font-bold text-slate-500 uppercase tracking-widest mt-1`}>{data.companyProfile.tagline || 'Business Management'}</p>
+                                {data.companyProfile.gstin && <p className="text-[10px] font-bold text-slate-400 uppercase mt-1">GSTIN: {data.companyProfile.gstin}</p>}
                             </div>
                         </div>
-                        <div className="text-right">
+                        <div className="text-right shrink-0">
                             <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 mb-0.5">
                               {printCopyPreset === 'ORIGINAL' ? 'Original for Recipient' : printCopyPreset === 'DUPLICATE' ? 'Duplicate for Transporter' : 'Triplicate for Supplier'}
                             </p>
-                            <h2 className="text-3xl font-black uppercase tracking-tight text-blue-600">{viewingInvoice.subType.replace('_', ' ')}</h2>
-                            <p className="text-xs font-bold text-slate-500 uppercase tracking-widest mt-1">{data.companyProfile.email}</p>
+                            <h2 className={`${printPaperSize === 'A5' ? 'text-xl' : 'text-3xl'} font-black uppercase tracking-tight text-blue-600 leading-tight`}>{getSubTypeLabel(viewingInvoice.subType)}</h2>
+                            {viewingInvoice.againstInvoiceNo && <p className="text-[10px] font-black text-amber-600 uppercase tracking-widest mt-0.5">Ref Invoice: #{viewingInvoice.againstInvoiceNo}</p>}
+                            <p className={`${printPaperSize === 'A5' ? 'text-[9px]' : 'text-xs'} font-bold text-slate-500 uppercase tracking-widest mt-1`}>{data.companyProfile.email}</p>
                             {viewingInvoice.extraFields?.customerCare && <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">Care: {viewingInvoice.extraFields.customerCare}</p>}
                         </div>
                     </div>
 
-                    <div className="flex mb-8">
+                    <div className={`flex ${printPaperSize === 'A5' ? 'mb-4' : 'mb-7'}`}>
                         <div className="h-1.5 w-24 bg-blue-600"></div>
                         <div className="h-1.5 flex-1 bg-slate-200"></div>
                     </div>
 
                     {/* Info Section - Split for Shipping */}
-                    <div className="flex justify-between items-start mb-8 gap-8">
+                    <div className={`flex justify-between items-start ${printPaperSize === 'A5' ? 'mb-4 gap-4' : 'mb-7 gap-8'}`}>
                         {/* Billing Details */}
-                        <div className="flex-1">
+                        <div className="flex-1 min-w-0">
                             <p className="text-slate-500 text-[10px] font-black uppercase tracking-widest mb-1">Details of Receiver (Billed To)</p>
-                            <h3 className="text-base font-black text-slate-900 mb-1">{toTitleCase(viewingInvoice.partyName || '')}</h3>
-                            <div className="text-xs font-medium text-slate-500 space-y-0.5">
+                            <h3 className={`${printPaperSize === 'A5' ? 'text-sm' : 'text-base'} font-black text-slate-900 mb-1`}>{toTitleCase(viewingInvoice.partyName || '')}</h3>
+                            <div className={`${printPaperSize === 'A5' ? 'text-[10px]' : 'text-xs'} font-medium text-slate-500 space-y-0.5`}>
                                 <p className="leading-tight">{viewingInvoice.partyAddress ? toTitleCase(viewingInvoice.partyAddress) : 'No Address Provided'}</p>
                                 <p>Ph: {viewingInvoice.partyPhone}</p>
                                 {viewingInvoice.partyArea && <p>Area: {toTitleCase(viewingInvoice.partyArea)} {viewingInvoice.partySubArea ? `, ${toTitleCase(viewingInvoice.partySubArea)}` : ''}</p>}
@@ -918,80 +1224,81 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
 
                         {/* Shipping Details */}
                         {viewingInvoice.shippingDetails && (
-                            <div className="flex-1 border-l border-slate-200 pl-8">
+                            <div className={`flex-1 min-w-0 border-l border-slate-200 ${printPaperSize === 'A5' ? 'pl-4' : 'pl-8'}`}>
                                 <p className="text-slate-500 text-[10px] font-black uppercase tracking-widest mb-1">Details of Consignee (Shipped To)</p>
-                                <h3 className="text-base font-black text-slate-900 mb-1">{toTitleCase(viewingInvoice.shippingDetails.name || '')}</h3>
-                                <div className="text-xs font-medium text-slate-500 space-y-0.5">
+                                <h3 className={`${printPaperSize === 'A5' ? 'text-sm' : 'text-base'} font-black text-slate-900 mb-1`}>{toTitleCase(viewingInvoice.shippingDetails.name || '')}</h3>
+                                <div className={`${printPaperSize === 'A5' ? 'text-[10px]' : 'text-xs'} font-medium text-slate-500 space-y-0.5`}>
                                     <p className="leading-tight">{toTitleCase(viewingInvoice.shippingDetails.address || '')}</p>
                                     {viewingInvoice.shippingDetails.gstin && <p className="font-bold">GSTIN: {viewingInvoice.shippingDetails.gstin.toUpperCase()}</p>}
                                 </div>
                             </div>
                         )}
 
-                        <div className="text-right space-y-1">
-                            <div className="mb-2">
-                                <span className="text-slate-900 font-bold text-lg">Invoice no : </span>
-                                <span className="text-slate-900 font-black text-lg">{viewingInvoice.invoiceNo}</span>
+                        <div className="text-right space-y-1 shrink-0">
+                            <div className="mb-1">
+                                <span className={`text-slate-900 font-bold ${printPaperSize === 'A5' ? 'text-xs' : 'text-lg'}`}>Invoice no : </span>
+                                <span className={`text-slate-900 font-black ${printPaperSize === 'A5' ? 'text-xs' : 'text-lg'}`}>{viewingInvoice.invoiceNo}</span>
                             </div>
-                            <p className="text-slate-500 font-bold">{new Date(viewingInvoice.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' })}</p>
+                            <p className={`text-slate-500 font-bold ${printPaperSize === 'A5' ? 'text-[10px]' : 'text-sm'}`}>{new Date(viewingInvoice.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' })}</p>
                             
                             {/* Extra Invoice Meta */}
-                            {viewingInvoice.extraFields?.poNo && <p className="text-xs font-bold text-slate-600">PO No: {viewingInvoice.extraFields.poNo}</p>}
-                            {viewingInvoice.extraFields?.vehicleNo && <p className="text-xs font-bold text-slate-600">Vehicle: {viewingInvoice.extraFields.vehicleNo}</p>}
-                            {viewingInvoice.extraFields?.ewayBill && <p className="text-xs font-bold text-slate-600">E-Way: {viewingInvoice.extraFields.ewayBill}</p>}
+                            {viewingInvoice.extraFields?.poNo && <p className="text-[10px] font-bold text-slate-600">PO No: {viewingInvoice.extraFields.poNo}</p>}
+                            {viewingInvoice.extraFields?.vehicleNo && <p className="text-[10px] font-bold text-slate-600">Vehicle: {viewingInvoice.extraFields.vehicleNo}</p>}
+                            {viewingInvoice.extraFields?.ewayBill && <p className="text-[10px] font-bold text-slate-600">E-Way: {viewingInvoice.extraFields.ewayBill}</p>}
                         </div>
                     </div>
 
                     {/* Table */}
-                    <div className="mb-8">
-                        <table className="w-full">
+                    <div className={printPaperSize === 'A5' ? 'mb-4' : 'mb-7'}>
+                        <table className="w-full border-collapse">
                             <thead>
-                                <tr className="bg-blue-600 text-white text-[10px] font-black uppercase tracking-widest">
-                                    <th className="py-3 px-2 text-left w-10">#</th>
-                                    <th className="py-3 px-2 text-left">Description</th>
-                                    <th className="py-3 px-2 text-center w-16">HSN</th>
-                                    <th className="py-3 px-2 text-center w-16">Qty</th>
-                                    <th className="py-3 px-2 text-right w-24">Rate</th>
+                                <tr className={`bg-blue-600 text-white ${printPaperSize === 'A5' ? 'text-[8px]' : 'text-[10px]'} font-black uppercase tracking-widest`}>
+                                    <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-6' : 'py-3 px-2 w-10'} text-left`}>#</th>
+                                    <th className={`${printPaperSize === 'A5' ? 'py-2 px-1' : 'py-3 px-2'} text-left`}>Description</th>
+                                    <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-12' : 'py-3 px-2 w-16'} text-center`}>HSN</th>
+                                    <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-9' : 'py-3 px-2 w-16'} text-center`}>Qty</th>
+                                    <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-14' : 'py-3 px-2 w-24'} text-right`}>Rate</th>
                                     {viewingInvoice.isIgst ? (
-                                        <th className="py-3 px-2 text-right w-20">IGST</th>
+                                        <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-14' : 'py-3 px-2 w-20'} text-right`}>IGST</th>
                                     ) : (
                                         <>
-                                            <th className="py-3 px-2 text-right w-16">CGST</th>
-                                            <th className="py-3 px-2 text-right w-16">SGST</th>
+                                            <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-12' : 'py-3 px-2 w-16'} text-right`}>CGST</th>
+                                            <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-12' : 'py-3 px-2 w-16'} text-right`}>SGST</th>
                                         </>
                                     )}
-                                    <th className="py-3 px-2 text-right w-28">Total</th>
+                                    <th className={`${printPaperSize === 'A5' ? 'py-2 px-1 w-16' : 'py-3 px-2 w-28'} text-right`}>Total</th>
                                 </tr>
                             </thead>
-                            <tbody className="text-xs font-bold text-slate-700">
+                            <tbody className={`${printPaperSize === 'A5' ? 'text-[9px]' : 'text-xs'} font-bold text-slate-700`}>
                                 {viewingInvoice.items.map((item, idx) => (
                                     <tr key={idx} className={idx % 2 === 0 ? 'bg-white' : 'bg-blue-50/50'}>
-                                        <td className="py-3 px-2 text-left border-b border-slate-100">{idx + 1}</td>
-                                        <td className="py-3 px-2 text-left border-b border-slate-100">
+                                        <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-left border-b border-slate-100`}>{idx + 1}</td>
+                                        <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-left border-b border-slate-100`}>
                                             <div className="font-bold">{toTitleCase(item.productName || '')}</div>
+                                            {item.serialNumber && <div className="text-[9px] text-indigo-600 font-bold uppercase mt-0.5">S/N: {item.serialNumber}</div>}
                                             {item.remarks && <div className="text-[10px] text-slate-500 font-medium italic mt-0.5">{toTitleCase(item.remarks)}</div>}
                                          </td>
-                                        <td className="py-3 px-2 text-center border-b border-slate-100">{item.hsn}</td>
-                                        <td className="py-3 px-2 text-center border-b border-slate-100">{item.quantity}</td>
-                                        <td className="py-3 px-2 text-right border-b border-slate-100">₹{item.rate}</td>
+                                        <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-center border-b border-slate-100`}>{item.hsn}</td>
+                                        <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-center border-b border-slate-100`}>{item.quantity}</td>
+                                        <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-right border-b border-slate-100`}>₹{item.rate}</td>
                                         {viewingInvoice.isIgst ? (
-                                            <td className="py-3 px-2 text-right border-b border-slate-100 text-slate-500">
+                                            <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-right border-b border-slate-100 text-slate-500`}>
                                                 <div>₹{item.igst.toFixed(2)}</div>
                                                 {item.gstRate > 0 && <div className="text-[9px] text-slate-400">({formatTaxRate(item.gstRate)}%)</div>}
                                             </td>
                                         ) : (
                                             <>
-                                                <td className="py-3 px-2 text-right border-b border-slate-100 text-slate-500">
+                                                <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-right border-b border-slate-100 text-slate-500`}>
                                                     <div>₹{item.cgst.toFixed(2)}</div>
                                                     {item.gstRate > 0 && <div className="text-[9px] text-slate-400">({formatTaxRate(item.gstRate / 2)}%)</div>}
                                                 </td>
-                                                <td className="py-3 px-2 text-right border-b border-slate-100 text-slate-500">
+                                                <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-right border-b border-slate-100 text-slate-500`}>
                                                     <div>₹{item.sgst.toFixed(2)}</div>
                                                     {item.gstRate > 0 && <div className="text-[9px] text-slate-400">({formatTaxRate(item.gstRate / 2)}%)</div>}
                                                 </td>
                                             </>
                                         )}
-                                        <td className="py-3 px-2 text-right border-b border-slate-100 text-slate-900">₹{item.amount.toFixed(2)}</td>
+                                        <td className={`${printPaperSize === 'A5' ? 'py-1.5 px-1' : 'py-3 px-2'} text-right border-b border-slate-100 text-slate-900`}>₹{item.amount.toFixed(2)}</td>
                                     </tr>
                                 ))}
                             </tbody>
@@ -1008,7 +1315,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                         const totalIgst = hsnRows.reduce((s, r) => s + r.igstAmount, 0);
                         const totalTax = hsnRows.reduce((s, r) => s + r.totalTax, 0);
                         return (
-                            <div className="mb-6">
+                            <div className={`${printPaperSize === 'A5' ? 'mb-4' : 'mb-6'} print-avoid-break`}>
                                 <p className="text-[9px] font-black uppercase tracking-widest text-slate-500 mb-1.5">HSN / SAC Tax Summary</p>
                                 <table className="w-full text-[9px] border border-slate-200 border-collapse">
                                     <thead>
@@ -1081,29 +1388,42 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                     <div className="flex-1"></div>
 
                     {/* Bottom Section */}
-                    <div className="flex justify-between items-end gap-12 mb-8">
+                    <div className={`flex justify-between items-end ${printPaperSize === 'A5' ? 'gap-5 mb-4' : 'gap-12 mb-7'} print-avoid-break`}>
                         
                         {/* Left Column: Bank & Terms */}
-                        <div className="flex-1 space-y-6">
-                            {viewingInvoice.bankDetails && (
-                                <div>
-                                    <div className="bg-blue-600 text-white font-black text-[10px] uppercase tracking-widest py-1 px-3 inline-block mb-2 rounded">
-                                        Banking Details
-                                    </div>
-                                    <div className="text-xs font-medium text-slate-600 space-y-0.5">
-                                        <p><span className="font-bold text-slate-800">Bank:</span> {viewingInvoice.bankDetails.bankName}</p>
-                                        <p><span className="font-bold text-slate-800">A/C No:</span> {viewingInvoice.bankDetails.accNo}</p>
-                                        <p><span className="font-bold text-slate-800">IFSC:</span> {viewingInvoice.bankDetails.ifsc}</p>
-                                        <p><span className="font-bold text-slate-800">Branch:</span> {viewingInvoice.bankDetails.branch}</p>
-                                    </div>
+                        <div className="flex-1 space-y-4 min-w-0">
+                            {(viewingInvoice.bankDetails || upiQrUrl) && (
+                                <div className={`flex items-start ${printPaperSize === 'A5' ? 'gap-2.5' : 'gap-4'}`}>
+                                    {viewingInvoice.bankDetails && (
+                                        <div className="min-w-0">
+                                            <div className="bg-blue-600 text-white font-black text-[10px] uppercase tracking-widest py-1 px-3 inline-block mb-2 rounded">
+                                                Banking Details
+                                            </div>
+                                            <div className={`${printPaperSize === 'A5' ? 'text-[9px]' : 'text-xs'} font-medium text-slate-600 space-y-0.5`}>
+                                                <p><span className="font-bold text-slate-800">Bank:</span> {viewingInvoice.bankDetails.bankName}</p>
+                                                <p><span className="font-bold text-slate-800">A/C No:</span> {viewingInvoice.bankDetails.accNo}</p>
+                                                <p><span className="font-bold text-slate-800">IFSC:</span> {viewingInvoice.bankDetails.ifsc}</p>
+                                                <p><span className="font-bold text-slate-800">Branch:</span> {viewingInvoice.bankDetails.branch}</p>
+                                                {(viewingInvoice.bankDetails.upiId || data.companyProfile.bankDetails?.upiId) && (
+                                                    <p><span className="font-bold text-slate-800">UPI:</span> {viewingInvoice.bankDetails.upiId || data.companyProfile.bankDetails?.upiId}</p>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )}
+                                    {upiQrUrl && (
+                                        <div className="border border-slate-200 rounded-xl p-1.5 bg-white text-center shrink-0">
+                                            <img src={upiQrUrl} alt="UPI Payment QR" className={`${printPaperSize === 'A5' ? 'w-16 h-16' : 'w-24 h-24'} object-contain mx-auto`} />
+                                            <p className="text-[8px] font-black uppercase tracking-widest text-slate-600 mt-1">Scan to Pay (UPI)</p>
+                                        </div>
+                                    )}
                                 </div>
                             )}
 
-                            <div className="pt-4 border-t border-slate-200">
+                            <div className="pt-3 border-t border-slate-200">
                                 {viewingInvoice.terms && (
                                     <>
                                         <p className="font-bold text-slate-800 text-[10px] mb-1 uppercase">Terms & Conditions :</p>
-                                        <div className="text-[9px] text-slate-500 leading-relaxed max-w-sm whitespace-pre-line">
+                                        <div className={`${printPaperSize === 'A5' ? 'text-[8px]' : 'text-[9px]'} text-slate-500 leading-relaxed max-w-sm whitespace-pre-line`}>
                                             {viewingInvoice.terms}
                                         </div>
                                     </>
@@ -1112,8 +1432,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                         </div>
 
                         {/* Right Column: Totals & Signature */}
-                        <div className="w-72 space-y-4">
-                            <div className="space-y-2 pb-2">
+                        <div className={`${printPaperSize === 'A5' ? 'w-52' : 'w-72'} space-y-3 shrink-0`}>
+                            <div className="space-y-1.5 pb-1">
                                 <div className="flex justify-between text-xs font-bold text-slate-600">
                                     <span>Sub Total</span>
                                     <span className="text-slate-900">₹{viewingInvoice.subTotal.toLocaleString()}</span>
@@ -1201,7 +1521,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                     </div>
 
                     {/* Footer Strip */}
-                    <div className="border-t-2 border-slate-200 pt-4 flex justify-between items-center text-slate-500">
+                    <div className="border-t-2 border-slate-200 pt-3 flex justify-between items-center text-slate-500 print-avoid-break">
                         <div className="flex items-center gap-2">
                             <Phone size={14} className="text-blue-600" />
                             <span className="text-[10px] font-bold">{data.companyProfile.phone}</span>
@@ -1212,15 +1532,36 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                         </div>
                     </div>
                 </div>
+             )}
            </div>
         </div>
       )}
 
       {/* Main UI */}
-      <div className="flex flex-col md:flex-row justify-between items-end gap-6 no-print">
-        <div className="flex bg-white p-1.5 rounded-[1.5rem] border border-slate-200 shadow-sm">
-          <button onClick={() => { setActiveTab('NEW'); resetForm(); }} className={`px-8 py-3 rounded-2xl text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-3 ${activeTab === 'NEW' ? 'bg-slate-900 text-white shadow-xl' : 'text-slate-500 hover:text-slate-700'}`}><Plus size={18} /> New Voucher</button>
-          <button onClick={() => setActiveTab('HISTORY')} className={`px-8 py-3 rounded-2xl text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-3 ${activeTab === 'HISTORY' ? 'bg-slate-900 text-white shadow-xl' : 'text-slate-500 hover:text-slate-700'}`}><History size={18} /> Logs</button>
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 no-print">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex bg-white p-1.5 rounded-[1.5rem] border border-slate-200 shadow-sm">
+            <button onClick={() => { setActiveTab('NEW'); resetForm(); }} className={`px-8 py-3 rounded-2xl text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-3 ${activeTab === 'NEW' ? 'bg-slate-900 text-white shadow-xl' : 'text-slate-500 hover:text-slate-700'}`}><Plus size={18} /> New Voucher</button>
+            <button onClick={() => setActiveTab('HISTORY')} className={`px-8 py-3 rounded-2xl text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-3 ${activeTab === 'HISTORY' ? 'bg-slate-900 text-white shadow-xl' : 'text-slate-500 hover:text-slate-700'}`}><History size={18} /> Logs</button>
+          </div>
+          {(editingInvoice || lastVoucherForType) && (
+            <button
+              type="button"
+              onClick={() => handleDuplicateInvoice(editingInvoice || lastVoucherForType!)}
+              className="px-4 py-3 bg-white border border-violet-200 text-violet-700 hover:bg-violet-600 hover:text-white rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all shadow-sm flex items-center gap-2"
+              title={editingInvoice ? `Duplicate ${editingInvoice.invoiceNo}` : `Duplicate last voucher (${lastVoucherForType?.invoiceNo})`}
+            >
+              <Copy size={15} /> {editingInvoice ? 'Duplicate Voucher' : 'Duplicate Last'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={cyclePrintPreset}
+            className="px-4 py-3 bg-white border border-slate-200 text-slate-700 hover:border-slate-400 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all shadow-sm flex items-center gap-2"
+            title="Quick switch print copy label (Original / Duplicate / Triplicate)"
+          >
+            <Printer size={15} className={themeClasses.text} /> Print Copy: {printPresetShort}
+          </button>
         </div>
         <div className="flex flex-col items-end">
            <span className="text-[9px] font-black uppercase text-slate-300 tracking-widest mb-1">Accounting Suite</span>
@@ -1245,13 +1586,37 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                 </div>
                 
                 <div className="flex flex-col gap-2 items-end">
-                    <div className="flex items-center gap-1.5 bg-slate-900/10 p-1 rounded-xl">
-                        {(['TAX_INVOICE', 'DELIVERY_CHALLAN', 'PROFORMA_INVOICE'] as const).map(t => (
-                            <button key={t} onClick={() => setSubType(t)} className={`px-2.5 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all ${subType === t ? 'bg-slate-900 text-white shadow-md' : 'text-slate-600 hover:bg-white/50'}`}>
-                                {t.replace('_', ' ')}
+                    <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/10 p-1 rounded-xl">
+                        {(type === 'SALE'
+                          ? (['TAX_INVOICE', 'CREDIT_NOTE', 'DELIVERY_CHALLAN', 'PROFORMA_INVOICE'] as const)
+                          : (['TAX_INVOICE', 'DEBIT_NOTE', 'DELIVERY_CHALLAN', 'PROFORMA_INVOICE'] as const)
+                        ).map(t => (
+                            <button
+                              key={t}
+                              onClick={() => {
+                                setSubType(t);
+                                if (!editingInvoice) {
+                                  setInvoiceNo(generateVoucherNumber(type, t, data.companyProfile.invoicePrefixes));
+                                }
+                              }}
+                              className={`px-2.5 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all ${subType === t ? (t === 'CREDIT_NOTE' || t === 'DEBIT_NOTE' ? 'bg-rose-600 text-white shadow-md' : 'bg-slate-900 text-white shadow-md') : 'text-slate-600 hover:bg-white/50'}`}
+                            >
+                                {t === 'CREDIT_NOTE' ? 'Credit Note (Return)' : t === 'DEBIT_NOTE' ? 'Debit Note (Return)' : t.replace('_', ' ')}
                             </button>
                         ))}
                     </div>
+                    {(subType === 'CREDIT_NOTE' || subType === 'DEBIT_NOTE' || againstInvoiceNo) && (
+                      <div className="flex items-center gap-2">
+                        <label className="text-[9px] font-black text-rose-600 uppercase tracking-widest">Against Inv #</label>
+                        <input
+                          type="text"
+                          value={againstInvoiceNo}
+                          onChange={e => setAgainstInvoiceNo(e.target.value.toUpperCase())}
+                          placeholder="e.g. SL-123456"
+                          className="border border-rose-200 bg-rose-50 rounded-lg px-2.5 py-1 text-[10px] font-black uppercase text-rose-700 outline-none w-32"
+                        />
+                      </div>
+                    )}
                     <div className="flex items-center gap-4">
                         <div className="flex items-center gap-2 cursor-pointer" onClick={() => setIsIgst(!isIgst)}>
                             <div className={`w-4 h-4 border-2 rounded flex items-center justify-center ${isIgst ? 'bg-blue-600 border-blue-600' : 'border-slate-300'}`}>
@@ -1418,6 +1783,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                         <td className="px-4 py-3">
                            <input list="plist" className="w-full bg-transparent outline-none font-bold text-slate-800 text-sm" placeholder="Start typing product name..." value={item.productName} onChange={e => updateItem(index, 'productName', e.target.value)} />
                            <input type="text" className="w-full bg-transparent outline-none font-medium text-slate-400 text-[10px] mt-0.5" placeholder="Add remarks/specifications..." value={item.remarks || ''} onChange={e => updateItem(index, 'remarks', e.target.value)} />
+                           <input type="text" className="w-full bg-transparent outline-none font-bold uppercase text-indigo-500 placeholder:text-slate-300 text-[9px] mt-0.5" placeholder="Serial / Warranty No (optional)" value={item.serialNumber || ''} onChange={e => updateItem(index, 'serialNumber', e.target.value.toUpperCase())} />
                          </td>
                         <td className="px-2 py-3 text-center">
                           <input type="text" className="w-20 text-center bg-slate-50 rounded-lg px-2 py-2 outline-none font-bold text-xs uppercase text-slate-700 border border-transparent focus:border-blue-300" placeholder="HSN" value={item.hsn || ''} onChange={e => updateItem(index, 'hsn', e.target.value)} />
@@ -1448,6 +1814,7 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                         <input className="border-2 border-slate-100 rounded-xl p-2.5 text-xs font-bold bg-slate-50 outline-none" placeholder="Account No" value={bankDetails.accNo} onChange={e => setBankDetails({...bankDetails, accNo: e.target.value})} />
                         <input className="border-2 border-slate-100 rounded-xl p-2.5 text-xs font-bold bg-slate-50 outline-none uppercase" placeholder="IFSC" value={bankDetails.ifsc} onChange={e => setBankDetails({...bankDetails, ifsc: toUpperText(e.target.value)})} />
                         <input className="border-2 border-slate-100 rounded-xl p-2.5 text-xs font-bold bg-slate-50 outline-none" placeholder="Branch" value={bankDetails.branch} onChange={e => setBankDetails({...bankDetails, branch: toTitleCase(e.target.value)})} />
+                        <input className="col-span-2 border-2 border-slate-100 rounded-xl p-2.5 text-xs font-bold bg-slate-50 outline-none" placeholder="UPI ID for Payment QR (e.g. shop@okhdfcbank)" value={bankDetails.upiId || ''} onChange={e => setBankDetails({...bankDetails, upiId: e.target.value.trim()})} />
                     </div>
                 </div>
                 <div className="space-y-3">
@@ -1553,8 +1920,8 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                       onChange={e => setPaymentRef(toUpperText(e.target.value))}
                     />
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Print Copy Preset</label>
+                  <div className="space-y-1.5">
+                    <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Print Copy &amp; Paper Size</label>
                     <div className="grid grid-cols-3 gap-1">
                       {([
                         { id: 'ORIGINAL', label: 'Orig.' },
@@ -1572,6 +1939,23 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                         </button>
                       ))}
                     </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {([
+                        { id: 'A4', label: 'A4' },
+                        { id: 'A5', label: 'A5' },
+                        { id: 'THERMAL', label: '80mm' }
+                      ] as const).map(sz => (
+                        <button
+                          key={sz.id}
+                          type="button"
+                          onClick={() => setPrintPaperSize(sz.id)}
+                          className={`py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all ${printPaperSize === sz.id ? `${themeClasses.bg} text-white border-transparent` : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'}`}
+                          title={sz.id === 'THERMAL' ? '3-inch Thermal Receipt (80mm)' : `${sz.id} Sheet`}
+                        >
+                          {sz.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <div className={`px-3.5 py-2.5 rounded-xl flex justify-between items-center ${remainingBalance > 0 ? 'bg-rose-50 text-rose-600 border border-rose-100' : 'bg-emerald-50 text-emerald-600 border border-emerald-100'}`}>
                     <div className="flex flex-col"><span className="text-[9px] font-black uppercase opacity-70">Balance Due</span><span className="font-black text-base tabular-nums">₹{remainingBalance.toLocaleString()}</span></div>
@@ -1579,10 +1963,17 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
-                    {editingInvoice && <button onClick={resetForm} className="py-3 bg-slate-100 text-slate-600 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all">Cancel Edit</button>}
-                    {!editingInvoice && <button onClick={() => handlePrint(null)} className="py-3 bg-slate-100 text-slate-600 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all flex items-center justify-center gap-1.5"><Printer size={14} /> Print</button>}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button onClick={() => handlePrint(null)} className="py-3 bg-slate-100 text-slate-700 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all flex items-center justify-center gap-1.5" title={`Print preview as ${printCopyPreset}`}><Printer size={14} /> Print ({printPresetShort})</button>
                     <button onClick={handleSaveInvoice} className={`py-3 text-white font-black rounded-xl shadow-lg uppercase tracking-wider text-[10px] active:scale-95 transition-all ${editingInvoice ? 'bg-amber-600' : themeClasses.bg}`}>{editingInvoice ? 'Update' : 'Post Ledger'}</button>
+                  </div>
+                  {editingInvoice && (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button type="button" onClick={() => handleDuplicateInvoice(editingInvoice)} className="py-2.5 bg-violet-50 text-violet-700 border border-violet-200 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-violet-600 hover:text-white transition-all flex items-center justify-center gap-1.5"><Copy size={13} /> Duplicate</button>
+                      <button type="button" onClick={resetForm} className="py-2.5 bg-slate-100 text-slate-600 font-black rounded-xl uppercase tracking-wider text-[10px] hover:bg-slate-200 transition-all">Cancel Edit</button>
+                    </div>
+                  )}
                 </div>
              </div>
           </div>
@@ -1654,7 +2045,40 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                  <span className="text-emerald-600">{type === 'SALE' ? 'Received' : 'Paid'}: ₹{logSummary.paid.toLocaleString()}</span>
                  <span className="text-rose-600">Due: ₹{logSummary.due.toLocaleString()}</span>
                </div>
-               <div className="flex items-center gap-2">
+               <div className="flex flex-wrap items-center gap-2">
+                 <div className="flex items-center bg-slate-100 p-1 rounded-xl gap-1" title="Default print copy preset for voucher printing">
+                   <span className="text-[9px] font-black uppercase text-slate-400 px-2 flex items-center gap-1"><Printer size={12} /> Copy</span>
+                   {([
+                     { id: 'ORIGINAL', label: 'Orig.' },
+                     { id: 'DUPLICATE', label: 'Dup.' },
+                     { id: 'TRIPLICATE', label: 'Trip.' }
+                   ] as const).map(cp => (
+                     <button
+                       key={cp.id}
+                       type="button"
+                       onClick={() => setPrintCopyPreset(cp.id)}
+                       className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all ${printCopyPreset === cp.id ? 'bg-slate-900 text-white shadow' : 'text-slate-500 hover:text-slate-900'}`}
+                     >
+                       {cp.label}
+                     </button>
+                   ))}
+                 </div>
+                 <div className="flex items-center bg-slate-100 p-1 rounded-xl gap-1" title="Print paper layout">
+                   {([
+                     { id: 'A4', label: 'A4' },
+                     { id: 'A5', label: 'A5' },
+                     { id: 'THERMAL', label: '80mm' }
+                   ] as const).map(sz => (
+                     <button
+                       key={sz.id}
+                       type="button"
+                       onClick={() => setPrintPaperSize(sz.id)}
+                       className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all ${printPaperSize === sz.id ? `${themeClasses.bg} text-white shadow` : 'text-slate-500 hover:text-slate-900'}`}
+                     >
+                       {sz.label}
+                     </button>
+                   ))}
+                 </div>
                  {hasActiveLogFilters && (
                    <button
                      type="button"
@@ -1715,7 +2139,10 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                        <td className="px-6 py-4 text-xs font-bold text-slate-500 whitespace-nowrap">{new Date(inv.date).toLocaleDateString()}</td>
                        <td className="px-4 py-4 font-black text-slate-900 whitespace-nowrap">
                            {inv.invoiceNo}
-                           <span className="block text-[8px] text-slate-400 uppercase font-bold mt-0.5">{inv.subType?.replace('_', ' ')}</span>
+                           <span className={`block text-[8px] uppercase font-bold mt-0.5 ${inv.subType === 'CREDIT_NOTE' || inv.subType === 'DEBIT_NOTE' ? 'text-rose-600' : inv.subType === 'PROFORMA_INVOICE' || inv.subType === 'DELIVERY_CHALLAN' ? 'text-indigo-600' : 'text-slate-400'}`}>
+                             {getSubTypeLabel(inv.subType)}
+                           </span>
+                           {inv.againstInvoiceNo && <span className="block text-[8px] text-amber-600 font-bold">Ref: #{inv.againstInvoiceNo}</span>}
                        </td>
                        <td className="px-4 py-4 font-bold text-slate-700">{toTitleCase(inv.partyName || '')}</td>
                        <td className="px-4 py-4">
@@ -1761,6 +2188,9 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                              </span>
                            )}
                            <button onClick={() => openPaymentUpdateModal(inv)} className="p-2 bg-white text-slate-400 hover:text-emerald-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="Update Payment, Mode & Txn ID"><IndianRupee size={15}/></button>
+                           {(inv.subType === 'PROFORMA_INVOICE' || inv.subType === 'DELIVERY_CHALLAN') && (
+                             <button onClick={() => handleConvertToTaxInvoice(inv)} className="p-2 bg-indigo-50 text-indigo-600 hover:bg-indigo-600 hover:text-white rounded-xl border border-indigo-100 shadow-sm active:scale-90 transition-all" title="Convert to Tax Invoice"><ArrowRight size={15}/></button>
+                           )}
                            <button onClick={() => handleDuplicateInvoice(inv)} className="p-2 bg-white text-slate-400 hover:text-violet-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="Duplicate Voucher"><Copy size={15}/></button>
                            <button onClick={() => setDetailInvoice(inv)} className="p-2 bg-white text-slate-400 hover:text-blue-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="View Details"><Eye size={15}/></button>
                            <button onClick={() => handleEditInvoice(inv)} className="p-2 bg-white text-slate-400 hover:text-amber-600 rounded-xl border border-slate-100 shadow-sm active:scale-90 transition-all" title="Edit Voucher"><Edit2 size={15}/></button>
@@ -1935,9 +2365,56 @@ const Invoicing: React.FC<InvoicingProps> = ({ data, updateData, type }) => {
                     </div>
                  </div>
               </div>
-              <div className="p-6 bg-slate-50 border-t flex justify-end gap-3">
-                 <button onClick={() => openPaymentUpdateModal(detailInvoice)} className="px-6 py-3 bg-emerald-600 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-emerald-700 transition-all flex items-center gap-2"><IndianRupee size={14}/> Update Payment / Mode</button>
-                 <button onClick={() => { setDetailInvoice(null); handleEditInvoice(detailInvoice); }} className="px-6 py-3 bg-slate-900 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-slate-800 transition-all flex items-center gap-2"><Edit2 size={14}/> Modify Voucher</button>
+              <div className="p-6 bg-slate-50 border-t flex flex-wrap items-center justify-between gap-3">
+                 <div className="flex flex-wrap items-center gap-2">
+                   <div className="flex items-center bg-white border border-slate-200 p-1 rounded-xl gap-1">
+                     {([
+                       { id: 'ORIGINAL', label: 'Orig.' },
+                       { id: 'DUPLICATE', label: 'Dup.' },
+                       { id: 'TRIPLICATE', label: 'Trip.' }
+                     ] as const).map(cp => (
+                       <button
+                         key={cp.id}
+                         type="button"
+                         onClick={() => setPrintCopyPreset(cp.id)}
+                         className={`px-2.5 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all ${printCopyPreset === cp.id ? 'bg-slate-900 text-white shadow' : 'text-slate-500 hover:text-slate-800'}`}
+                       >
+                         {cp.label}
+                       </button>
+                     ))}
+                   </div>
+                   <div className="flex items-center bg-white border border-slate-200 p-1 rounded-xl gap-1">
+                     {([
+                       { id: 'A4', label: 'A4' },
+                       { id: 'A5', label: 'A5' },
+                       { id: 'THERMAL', label: '80mm' }
+                     ] as const).map(sz => (
+                       <button
+                         key={sz.id}
+                         type="button"
+                         onClick={() => setPrintPaperSize(sz.id)}
+                         className={`px-2.5 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all ${printPaperSize === sz.id ? `${themeClasses.bg} text-white shadow` : 'text-slate-500 hover:text-slate-800'}`}
+                       >
+                         {sz.label}
+                       </button>
+                     ))}
+                   </div>
+                   <button
+                     type="button"
+                     onClick={() => handlePrint(detailInvoice)}
+                     className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-[9px] font-black uppercase tracking-wider flex items-center gap-1.5"
+                   >
+                     <Printer size={13} /> Print
+                   </button>
+                 </div>
+                 <div className="flex flex-wrap justify-end gap-2.5">
+                   {(detailInvoice.subType === 'PROFORMA_INVOICE' || detailInvoice.subType === 'DELIVERY_CHALLAN') && (
+                     <button onClick={() => handleConvertToTaxInvoice(detailInvoice)} className="px-5 py-3 bg-indigo-600 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-indigo-700 transition-all flex items-center gap-2"><ArrowRight size={14}/> Convert to Tax Invoice</button>
+                   )}
+                   <button onClick={() => handleDuplicateInvoice(detailInvoice)} className="px-5 py-3 bg-violet-600 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-violet-700 transition-all flex items-center gap-2"><Copy size={14}/> Duplicate Voucher</button>
+                   <button onClick={() => openPaymentUpdateModal(detailInvoice)} className="px-5 py-3 bg-emerald-600 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-emerald-700 transition-all flex items-center gap-2"><IndianRupee size={14}/> Update Payment</button>
+                   <button onClick={() => { setDetailInvoice(null); handleEditInvoice(detailInvoice); }} className="px-5 py-3 bg-slate-900 text-white font-black text-[10px] uppercase tracking-widest rounded-xl hover:bg-slate-800 transition-all flex items-center gap-2"><Edit2 size={14}/> Modify</button>
+                 </div>
               </div>
            </div>
         </div>

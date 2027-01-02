@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { AppData, Transaction, Customer, Supplier, OtherParty, AttendanceStatus, AttendanceRecord } from '../types';
+import { AppData, BillAllocation, PdcEntry, Transaction, Customer, Supplier, OtherParty, AttendanceStatus, AttendanceRecord } from '../types';
 import { 
   HandCoins, Save, History, IndianRupee, User, Search, Calendar, Landmark, 
   ArrowRightLeft, UserPlus, X, Briefcase, Users as UsersIcon, Banknote, 
@@ -11,7 +11,7 @@ import {
   Edit2, Trash2, RotateCcw, BriefcaseBusiness, MessageCircle
 } from 'lucide-react';
 import { buildWaMeUrl, formatWhatsAppPhone } from '../services/marketingEngine';
-import { applyUnifiedBalanceDelta, isDualGstinParty } from '../services/partyAccounts';
+import { applyUnifiedBalanceDelta, isDualGstinParty, normalizeGstin } from '../services/partyAccounts';
 
 interface PaymentsProps {
   data: AppData;
@@ -19,7 +19,7 @@ interface PaymentsProps {
 }
 
 const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
-  const [activeTab, setActiveTab] = useState<'LEDGER' | 'STAFF_SUMMARY' | 'ATTENDANCE' | 'PAYROLL_GEN'>('LEDGER');
+  const [activeTab, setActiveTab] = useState<'LEDGER' | 'CONTRA' | 'JOURNAL' | 'PDC' | 'STAFF_SUMMARY' | 'ATTENDANCE' | 'PAYROLL_GEN'>('LEDGER');
   const [partyCategory, setPartyCategory] = useState<'CUSTOMER' | 'SUPPLIER' | 'OTHER'>('CUSTOMER');
   const [payType, setPayType] = useState<'COLLECT' | 'PAY'>('COLLECT');
   const [payPartyId, setPayPartyId] = useState('');
@@ -33,6 +33,36 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
   const [isSalaryDisbursal, setIsSalaryDisbursal] = useState(false);
   const [expenseCategory, setExpenseCategory] = useState('Payment');
   const [editingTxId, setEditingTxId] = useState<string | null>(null);
+
+  // Tally Bill-Wise Allocation State
+  const [billRefType, setBillRefType] = useState<'AGAINST_REF' | 'ON_ACCOUNT' | 'ADVANCE'>('ON_ACCOUNT');
+  const [billAllocMap, setBillAllocMap] = useState<Record<string, number>>({});
+
+  // Contra Voucher State
+  const [contraFrom, setContraFrom] = useState<'CASH' | 'BANK'>('CASH');
+  const [contraTo, setContraTo] = useState<'CASH' | 'BANK'>('BANK');
+  const [contraDate, setContraDate] = useState(new Date().toISOString().split('T')[0]);
+  const [contraAmount, setContraAmount] = useState('');
+  const [contraRef, setContraRef] = useState('');
+  const [contraNote, setContraNote] = useState('');
+
+  // Journal Voucher State
+  const [journalDate, setJournalDate] = useState(new Date().toISOString().split('T')[0]);
+  const [journalDrAccount, setJournalDrAccount] = useState('Depreciation');
+  const [journalCrAccount, setJournalCrAccount] = useState('Accumulated Depreciation');
+  const [journalAmount, setJournalAmount] = useState('');
+  const [journalNote, setJournalNote] = useState('');
+
+  // PDC Register State
+  const [pdcDirection, setPdcDirection] = useState<'RECEIVABLE' | 'PAYABLE'>('RECEIVABLE');
+  const [pdcPartyId, setPdcPartyId] = useState('');
+  const [pdcPartyName, setPdcPartyName] = useState('');
+  const [pdcBankName, setPdcBankName] = useState('');
+  const [pdcChequeNo, setPdcChequeNo] = useState('');
+  const [pdcChequeDate, setPdcChequeDate] = useState(new Date().toISOString().split('T')[0]);
+  const [pdcAmount, setPdcAmount] = useState('');
+  const [pdcRemarks, setPdcRemarks] = useState('');
+  const [pdcStatusFilter, setPdcStatusFilter] = useState<'ALL' | 'PENDING' | 'CLEARED' | 'BOUNCED'>('ALL');
   
   // Staff & Attendance State
   const [attendanceDate, setAttendanceDate] = useState(new Date().toISOString().split('T')[0]);
@@ -51,6 +81,43 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
 
   const selectedParty = useMemo(() => parties.find(p => p.id === payPartyId), [parties, payPartyId]);
   const employees = useMemo(() => data.others.filter(o => o.type === 'EMPLOYEE'), [data.others]);
+
+  const openPartyBills = useMemo(() => {
+    if (!selectedParty || partyCategory === 'OTHER') return [];
+    const targetType = payType === 'COLLECT' ? 'SALE' : 'PURCHASE';
+    const selGstin = normalizeGstin((selectedParty as Customer | Supplier).gstin);
+    return data.invoices
+      .filter(inv => {
+        if (inv.type !== targetType) return false;
+        if (inv.subType === 'PROFORMA_INVOICE' || inv.subType === 'CREDIT_NOTE' || inv.subType === 'DEBIT_NOTE') return false;
+        const matchesId = inv.partyId === selectedParty.id;
+        const matchesGstin = selGstin.length >= 10 && normalizeGstin(inv.partyGstin) === selGstin;
+        if (!matchesId && !matchesGstin) return false;
+        return (Number(inv.grandTotal) || 0) - (Number(inv.amountPaid) || 0) > 0.5;
+      })
+      .sort((a, b) => (new Date(a.date).getTime() || 0) - (new Date(b.date).getTime() || 0));
+  }, [selectedParty, partyCategory, payType, data.invoices]);
+
+  const toggleBillAllocation = (invoiceId: string, dueAmt: number) => {
+    setBillAllocMap(prev => {
+      const next: Record<string, number> = { ...prev };
+      if (next[invoiceId] !== undefined) delete next[invoiceId];
+      else next[invoiceId] = Math.round(dueAmt * 100) / 100;
+      const sum = Object.values(next).reduce<number>((a, b) => a + (Number(b) || 0), 0);
+      if (sum > 0) setPayAmount(String(Math.round(sum * 100) / 100));
+      return next;
+    });
+  };
+
+  const updateBillAllocationAmount = (invoiceId: string, val: number, maxDue: number) => {
+    const safe = Math.max(0, Math.min(maxDue, Number(val) || 0));
+    setBillAllocMap(prev => {
+      const next: Record<string, number> = { ...prev, [invoiceId]: safe };
+      const sum = Object.values(next).reduce<number>((a, b) => a + (Number(b) || 0), 0);
+      if (sum > 0) setPayAmount(String(Math.round(sum * 100) / 100));
+      return next;
+    });
+  };
 
   // Attendance Logic
   const handleMarkAttendance = (empId: string, status: AttendanceStatus) => {
@@ -140,12 +207,19 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     let updatedCustomers = [...data.customers];
     let updatedSuppliers = [...data.suppliers];
     let updatedOthers = [...data.others];
+    let updatedInvoices = [...data.invoices];
     let updatedTransactions = [...data.transactions];
 
     // Revert old transaction impact if editing
     if (editingTxId) {
       const oldTx = data.transactions.find(t => t.id === editingTxId);
       if (oldTx) {
+        if (oldTx.billAllocations?.length) {
+          oldTx.billAllocations.forEach(alloc => {
+            const idx = updatedInvoices.findIndex(i => i.id === alloc.invoiceId);
+            if (idx > -1) updatedInvoices[idx] = { ...updatedInvoices[idx], amountPaid: Math.max(0, Math.round((updatedInvoices[idx].amountPaid - alloc.amount) * 100) / 100) };
+          });
+        }
         const resolved = resolveTxParty(oldTx);
         if (resolved) {
           if (resolved.category === 'CUSTOMER' || resolved.category === 'SUPPLIER') {
@@ -154,7 +228,6 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
               suppliers: updatedSuppliers,
               partyId: resolved.party.id,
               partyGstin: (resolved.party as Customer | Supplier).gstin,
-              // CREDIT reduced net receivable -> revert by adding; DEBIT increased net receivable -> revert by subtracting
               deltaReceivable: oldTx.type === 'CREDIT' ? oldTx.amount : -oldTx.amount
             });
             updatedCustomers = reverted.customers;
@@ -167,6 +240,25 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
       }
     }
 
+    // Build bill allocations if AGAINST_REF selected
+    const billAllocations: BillAllocation[] = [];
+    if (partyCategory !== 'OTHER' && billRefType === 'AGAINST_REF') {
+      Object.entries(billAllocMap).forEach(([invId, amt]) => {
+        const cleanAmt = Math.round((Number(amt) || 0) * 100) / 100;
+        if (cleanAmt <= 0) return;
+        const idx = updatedInvoices.findIndex(i => i.id === invId);
+        if (idx > -1) {
+          const inv = updatedInvoices[idx];
+          const maxDue = Math.max(0, inv.grandTotal - inv.amountPaid);
+          const appliedAmt = Math.min(cleanAmt, maxDue);
+          if (appliedAmt > 0) {
+            updatedInvoices[idx] = { ...inv, amountPaid: Math.round((inv.amountPaid + appliedAmt) * 100) / 100 };
+            billAllocations.push({ invoiceId: inv.id, invoiceNo: inv.invoiceNo, amount: appliedAmt });
+          }
+        }
+      });
+    }
+
     // Apply new transaction impact
     if (partyCategory === 'CUSTOMER' || partyCategory === 'SUPPLIER') {
       const applied = applyUnifiedBalanceDelta({
@@ -174,7 +266,6 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
         suppliers: updatedSuppliers,
         partyId: payPartyId,
         partyGstin: (party as Customer | Supplier).gstin,
-        // COLLECT (CREDIT) reduces net receivable; PAY (DEBIT) increases net receivable (reduces payable)
         deltaReceivable: payType === 'COLLECT' ? -amountNum : amountNum
       });
       updatedCustomers = applied.customers;
@@ -189,10 +280,11 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     else finalCategory = 'Sale';
 
     const refSegment = normalizedRef ? ` Txn Ref: ${normalizedRef}.` : '';
+    const allocSegment = billAllocations.length > 0 ? ` Against: ${billAllocations.map(a => `#${a.invoiceNo} (₹${a.amount})`).join(', ')}.` : (billRefType === 'ADVANCE' ? ' [Advance]' : '');
     const noteSegment = cleanRemarks ? ` Note: ${cleanRemarks}` : '';
     const txDescription = isSalaryDisbursal
       ? `Payroll Settlement: ${party.name} [${paymentMode}].${refSegment}${noteSegment || ' Monthly Cycle'}`
-      : `Ledger ${payType === 'COLLECT' ? 'Recovery' : 'Remittance'} [${paymentMode}] — ${party.name}.${refSegment}${noteSegment}`;
+      : `Ledger ${payType === 'COLLECT' ? 'Recovery' : 'Remittance'} [${paymentMode}] — ${party.name}.${allocSegment}${refSegment}${noteSegment}`;
 
     const newTx: Transaction = {
       id: editingTxId || Math.random().toString(36).substr(2, 9),
@@ -201,10 +293,13 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
       amount: amountNum,
       type: payType === 'COLLECT' ? 'CREDIT' : 'DEBIT',
       category: finalCategory,
+      voucherType: payType === 'COLLECT' ? 'RECEIPT' : 'PAYMENT',
       paymentMode,
       paymentRef: normalizedRef || undefined,
       partyId: party.id,
-      partyName: party.name
+      partyName: party.name,
+      billRefType: partyCategory !== 'OTHER' ? billRefType : undefined,
+      billAllocations: billAllocations.length > 0 ? billAllocations : undefined
     };
 
     if (editingTxId) {
@@ -212,9 +307,9 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
       if (tIdx > -1) updatedTransactions[tIdx] = newTx;
     } else updatedTransactions.push(newTx);
 
-    updateData({ transactions: updatedTransactions, customers: updatedCustomers, suppliers: updatedSuppliers, others: updatedOthers });
+    updateData({ transactions: updatedTransactions, invoices: updatedInvoices, customers: updatedCustomers, suppliers: updatedSuppliers, others: updatedOthers });
     resetForm();
-    showToast(editingTxId ? 'Ledger entry updated.' : 'Payment posted & balance synced.');
+    showToast(editingTxId ? 'Ledger entry updated.' : billAllocations.length > 0 ? `Payment posted & ${billAllocations.length} bill(s) settled.` : 'Payment posted & balance synced.');
   };
 
   const handleEditTransaction = (tx: Transaction) => {
@@ -245,9 +340,17 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     let updatedCustomers = [...data.customers];
     let updatedSuppliers = [...data.suppliers];
     let updatedOthers = [...data.others];
+    let updatedInvoices = [...data.invoices];
+
+    if (tx.billAllocations?.length) {
+      tx.billAllocations.forEach(alloc => {
+        const idx = updatedInvoices.findIndex(i => i.id === alloc.invoiceId);
+        if (idx > -1) updatedInvoices[idx] = { ...updatedInvoices[idx], amountPaid: Math.max(0, Math.round((updatedInvoices[idx].amountPaid - alloc.amount) * 100) / 100) };
+      });
+    }
     
     const resolved = resolveTxParty(tx);
-    if (resolved) {
+    if (resolved && tx.voucherType !== 'CONTRA' && tx.voucherType !== 'JOURNAL') {
       if (resolved.category === 'CUSTOMER' || resolved.category === 'SUPPLIER') {
         const reverted = applyUnifiedBalanceDelta({
           customers: updatedCustomers,
@@ -269,10 +372,135 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
 
     updateData({
       transactions: data.transactions.filter(t => t.id !== id),
+      invoices: updatedInvoices,
       customers: updatedCustomers,
       suppliers: updatedSuppliers,
       others: updatedOthers
     });
+  };
+
+  // --- CONTRA VOUCHER ---
+  const handlePostContra = () => {
+    const amt = Number(contraAmount);
+    if (!amt || amt <= 0 || contraFrom === contraTo) {
+      showToast('Select different Cash/Bank accounts and enter a valid amount.', 'error');
+      return;
+    }
+    const newTx: Transaction = {
+      id: Math.random().toString(36).substr(2, 9),
+      date: new Date(contraDate).toISOString(),
+      description: `Contra Transfer: ${contraFrom} → ${contraTo}${contraNote.trim() ? ` — ${contraNote.trim()}` : ''}`,
+      amount: amt,
+      type: 'CREDIT',
+      category: 'Contra',
+      voucherType: 'CONTRA',
+      paymentMode: contraTo === 'CASH' ? 'CASH' : 'BANK',
+      paymentRef: contraRef.trim().toUpperCase() || undefined,
+      fromAccount: contraFrom,
+      toAccount: contraTo
+    };
+    updateData({ transactions: [...data.transactions, newTx] });
+    setContraAmount('');
+    setContraRef('');
+    setContraNote('');
+    showToast(`Contra posted: ₹${amt.toLocaleString('en-IN')} (${contraFrom} → ${contraTo}).`);
+  };
+
+  // --- JOURNAL VOUCHER ---
+  const handlePostJournal = () => {
+    const amt = Number(journalAmount);
+    if (!amt || amt <= 0 || !journalDrAccount.trim() || !journalCrAccount.trim()) {
+      showToast('Enter Debit ledger, Credit ledger, and valid amount.', 'error');
+      return;
+    }
+    const newTx: Transaction = {
+      id: Math.random().toString(36).substr(2, 9),
+      date: new Date(journalDate).toISOString(),
+      description: `Journal: Dr ${journalDrAccount.trim()} / Cr ${journalCrAccount.trim()}${journalNote.trim() ? ` — ${journalNote.trim()}` : ''}`,
+      amount: amt,
+      type: 'DEBIT',
+      category: 'Journal',
+      voucherType: 'JOURNAL',
+      debitAccount: journalDrAccount.trim(),
+      creditAccount: journalCrAccount.trim()
+    };
+    updateData({ transactions: [...data.transactions, newTx] });
+    setJournalAmount('');
+    setJournalNote('');
+    showToast('Journal voucher posted.');
+  };
+
+  // --- PDC REGISTER ---
+  const handleAddPdc = () => {
+    const amt = Number(pdcAmount);
+    const chosenParty = (pdcDirection === 'RECEIVABLE' ? data.customers : data.suppliers).find(p => p.id === pdcPartyId);
+    const finalName = chosenParty?.name || pdcPartyName.trim();
+    if (!finalName || !pdcChequeNo.trim() || !amt || amt <= 0) {
+      showToast('Enter party name, cheque number, and valid amount.', 'error');
+      return;
+    }
+    const entry: PdcEntry = {
+      id: `pdc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      direction: pdcDirection,
+      partyId: chosenParty?.id,
+      partyName: finalName,
+      bankName: pdcBankName.trim() || 'Bank',
+      chequeNo: pdcChequeNo.trim().toUpperCase(),
+      chequeDate: pdcChequeDate,
+      amount: amt,
+      status: 'PENDING',
+      remarks: pdcRemarks.trim() || undefined,
+      createdAt: new Date().toISOString()
+    };
+    updateData({ pdcEntries: [entry, ...(data.pdcEntries || [])] });
+    setPdcPartyId(''); setPdcPartyName(''); setPdcBankName(''); setPdcChequeNo(''); setPdcAmount(''); setPdcRemarks('');
+    showToast('Post-dated cheque added to register.');
+  };
+
+  const handlePdcAction = (entry: PdcEntry, action: 'CLEAR' | 'BOUNCE' | 'DELETE') => {
+    const current = data.pdcEntries || [];
+    if (action === 'DELETE') {
+      updateData({ pdcEntries: current.filter(p => p.id !== entry.id) });
+      return;
+    }
+    if (action === 'BOUNCE') {
+      updateData({ pdcEntries: current.map(p => p.id === entry.id ? { ...p, status: 'BOUNCED' } : p) });
+      showToast(`Cheque #${entry.chequeNo} marked Bounced.`, 'error');
+      return;
+    }
+    // CLEAR: post to transactions and adjust unified balance
+    let updatedCustomers = [...data.customers];
+    let updatedSuppliers = [...data.suppliers];
+    if (entry.partyId) {
+      const res = applyUnifiedBalanceDelta({
+        customers: updatedCustomers,
+        suppliers: updatedSuppliers,
+        partyId: entry.partyId,
+        deltaReceivable: entry.direction === 'RECEIVABLE' ? -entry.amount : entry.amount
+      });
+      updatedCustomers = res.customers;
+      updatedSuppliers = res.suppliers;
+    }
+    const tx: Transaction = {
+      id: Math.random().toString(36).substr(2, 9),
+      date: new Date().toISOString(),
+      description: `PDC Cleared [CHEQUE] #${entry.chequeNo} (${entry.bankName}) — ${entry.partyName}`,
+      amount: entry.amount,
+      type: entry.direction === 'RECEIVABLE' ? 'CREDIT' : 'DEBIT',
+      category: entry.direction === 'RECEIVABLE' ? 'Sale' : 'Payment',
+      voucherType: entry.direction === 'RECEIVABLE' ? 'RECEIPT' : 'PAYMENT',
+      paymentMode: 'CHEQUE',
+      paymentRef: entry.chequeNo,
+      partyId: entry.partyId,
+      partyName: entry.partyName
+    };
+    updateData({
+      pdcEntries: current.map(p => p.id === entry.id ? { ...p, status: 'CLEARED', clearedAt: new Date().toISOString() } : p),
+      transactions: [...data.transactions, tx],
+      customers: updatedCustomers,
+      suppliers: updatedSuppliers
+    });
+    showToast(`Cheque #${entry.chequeNo} cleared & posted to ledger!`);
   };
 
   const handleSaveStaff = (staff: OtherParty) => {
@@ -298,6 +526,8 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
     setPayAmount('');
     setPayRemarks('');
     setPayPartyId('');
+    setBillRefType('ON_ACCOUNT');
+    setBillAllocMap({});
     setIsSalaryDisbursal(false);
     setExpenseCategory('Payment');
     setPaymentMode('CASH');
@@ -459,6 +689,59 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
                 </select>
               </div>
 
+              {partyCategory !== 'OTHER' && selectedParty && (
+                <div className="space-y-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[9px] font-black uppercase tracking-widest text-slate-500">Bill-Wise Ref</span>
+                    <div className="flex gap-1">
+                      {([
+                        { id: 'AGAINST_REF', label: 'Agst Ref' },
+                        { id: 'ON_ACCOUNT', label: 'On A/C' },
+                        { id: 'ADVANCE', label: 'Advance' }
+                      ] as const).map(opt => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => { setBillRefType(opt.id); if (opt.id !== 'AGAINST_REF') setBillAllocMap({}); }}
+                          className={`px-2 py-1 rounded-md text-[8px] font-black uppercase tracking-wider transition-all ${billRefType === opt.id ? 'bg-indigo-600 text-white' : 'bg-white text-slate-500 border border-slate-200'}`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {billRefType === 'AGAINST_REF' && (
+                    <div className="max-h-36 overflow-y-auto space-y-1.5 pt-1">
+                      {openPartyBills.length === 0 ? (
+                        <p className="text-[10px] font-bold text-slate-400 text-center py-2">No unpaid invoices found for this account.</p>
+                      ) : openPartyBills.map(inv => {
+                        const due = Math.round((inv.grandTotal - inv.amountPaid) * 100) / 100;
+                        const checked = billAllocMap[inv.id] !== undefined;
+                        return (
+                          <div key={inv.id} className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-[10px] ${checked ? 'bg-indigo-50 border-indigo-200' : 'bg-white border-slate-200'}`}>
+                            <label className="flex items-center gap-2 cursor-pointer min-w-0 flex-1">
+                              <input type="checkbox" checked={checked} onChange={() => toggleBillAllocation(inv.id, due)} className="accent-indigo-600" />
+                              <div className="truncate">
+                                <span className="font-black text-slate-800">#{inv.invoiceNo}</span>
+                                <span className="block text-[8px] text-slate-400">Due: ₹{due.toLocaleString('en-IN')}</span>
+                              </div>
+                            </label>
+                            {checked && (
+                              <input
+                                type="number"
+                                className="w-20 border border-indigo-200 rounded px-1.5 py-0.5 text-[10px] font-black text-right bg-white outline-none"
+                                value={billAllocMap[inv.id]}
+                                onChange={e => updateBillAllocationAmount(inv.id, Number(e.target.value), due)}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {partyCategory === 'OTHER' && payType === 'PAY' && (
                  <div onClick={() => setIsSalaryDisbursal(!isSalaryDisbursal)} className={`px-3 py-2 rounded-xl border-2 cursor-pointer flex items-center gap-2.5 transition-all ${isSalaryDisbursal ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-100'}`}>
                     <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${isSalaryDisbursal ? 'border-blue-600 bg-blue-600' : 'border-slate-300'}`}>
@@ -521,10 +804,13 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
       <div className="xl:col-span-2 space-y-6">
         <div className="bg-white rounded-[2rem] border border-slate-200 shadow-sm overflow-hidden flex flex-col min-h-[680px]">
           <div className="p-1 border-b border-slate-100 bg-slate-50/50 flex items-center justify-start overflow-x-auto custom-scrollbar">
-            <button onClick={() => setActiveTab('LEDGER')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'LEDGER' ? 'bg-white text-slate-900 border-r border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><History size={15} /> Transaction Audit</button>
-            <button onClick={() => setActiveTab('STAFF_SUMMARY')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'STAFF_SUMMARY' ? 'bg-white text-slate-600 border-l border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><UsersIcon size={15} /> Staff Directory</button>
-            <button onClick={() => setActiveTab('ATTENDANCE')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'ATTENDANCE' ? 'bg-white text-indigo-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><CalendarCheck size={15} /> Attendance</button>
-            <button onClick={() => setActiveTab('PAYROLL_GEN')} className={`px-6 py-4 text-[10px] font-black uppercase tracking-[0.15em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'PAYROLL_GEN' ? 'bg-white text-blue-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><Calculator size={15} /> Process Payroll</button>
+            <button onClick={() => setActiveTab('LEDGER')} className={`px-5 py-4 text-[10px] font-black uppercase tracking-[0.12em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'LEDGER' ? 'bg-white text-slate-900 border-r border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><History size={14} /> Audit</button>
+            <button onClick={() => setActiveTab('CONTRA')} className={`px-5 py-4 text-[10px] font-black uppercase tracking-[0.12em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'CONTRA' ? 'bg-white text-emerald-700 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><ArrowRightLeft size={14} /> Contra</button>
+            <button onClick={() => setActiveTab('JOURNAL')} className={`px-5 py-4 text-[10px] font-black uppercase tracking-[0.12em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'JOURNAL' ? 'bg-white text-violet-700 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><FileText size={14} /> Journal</button>
+            <button onClick={() => setActiveTab('PDC')} className={`px-5 py-4 text-[10px] font-black uppercase tracking-[0.12em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'PDC' ? 'bg-white text-amber-700 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><CreditCard size={14} /> PDC Register</button>
+            <button onClick={() => setActiveTab('STAFF_SUMMARY')} className={`px-5 py-4 text-[10px] font-black uppercase tracking-[0.12em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'STAFF_SUMMARY' ? 'bg-white text-slate-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><UsersIcon size={14} /> Staff</button>
+            <button onClick={() => setActiveTab('ATTENDANCE')} className={`px-5 py-4 text-[10px] font-black uppercase tracking-[0.12em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'ATTENDANCE' ? 'bg-white text-indigo-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><CalendarCheck size={14} /> Attendance</button>
+            <button onClick={() => setActiveTab('PAYROLL_GEN')} className={`px-5 py-4 text-[10px] font-black uppercase tracking-[0.12em] flex items-center gap-2 transition-all shrink-0 ${activeTab === 'PAYROLL_GEN' ? 'bg-white text-blue-600 border-x border-slate-200 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}><Calculator size={14} /> Payroll</button>
           </div>
 
           <div className="overflow-x-auto flex-1">
@@ -593,6 +879,198 @@ const Payments: React.FC<PaymentsProps> = ({ data, updateData }) => {
                         <td colSpan={6} className="py-16 text-center text-xs font-bold text-slate-400 uppercase tracking-widest">No matching payment entries found</td>
                       </tr>
                     )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {activeTab === 'CONTRA' && (
+              <div className="p-6 space-y-6">
+                <div className="bg-emerald-50/60 border border-emerald-200 rounded-2xl p-5 space-y-4">
+                  <h3 className="text-xs font-black uppercase tracking-widest text-emerald-800 flex items-center gap-2"><ArrowRightLeft size={16}/> New Contra Voucher (Cash ↔ Bank)</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">From Account</label>
+                      <select className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={contraFrom} onChange={e => { const v = e.target.value as 'CASH' | 'BANK'; setContraFrom(v); setContraTo(v === 'CASH' ? 'BANK' : 'CASH'); }}>
+                        <option value="CASH">Cash-in-Hand</option>
+                        <option value="BANK">Bank / UPI Account</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">To Account</label>
+                      <select className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={contraTo} onChange={e => { const v = e.target.value as 'CASH' | 'BANK'; setContraTo(v); setContraFrom(v === 'CASH' ? 'BANK' : 'CASH'); }}>
+                        <option value="BANK">Bank / UPI Account</option>
+                        <option value="CASH">Cash-in-Hand</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Date</label>
+                      <input type="date" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={contraDate} onChange={e => setContraDate(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Amount (₹)</label>
+                      <input type="number" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-black bg-white" placeholder="0" value={contraAmount} onChange={e => setContraAmount(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Ref / Slip #</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold uppercase bg-white" placeholder="Optional" value={contraRef} onChange={e => setContraRef(e.target.value.toUpperCase())} />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Narration</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-semibold bg-white" placeholder="Cash deposited / withdrawn" value={contraNote} onChange={e => setContraNote(e.target.value)} />
+                    </div>
+                  </div>
+                  <button onClick={handlePostContra} className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow">Post Contra Transfer</button>
+                </div>
+
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] border-b">
+                    <tr><th className="px-4 py-3">Date</th><th className="px-4 py-3">Transfer</th><th className="px-4 py-3">Ref</th><th className="px-4 py-3 text-right">Amount</th><th className="px-4 py-3 text-center">Action</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {data.transactions.filter(t => t.voucherType === 'CONTRA' || t.category === 'Contra').map(t => (
+                      <tr key={t.id}>
+                        <td className="px-4 py-3 font-bold text-slate-600">{new Date(t.date).toLocaleDateString('en-IN')}</td>
+                        <td className="px-4 py-3 font-bold text-slate-800">{t.description}</td>
+                        <td className="px-4 py-3 text-indigo-600 font-black">{t.paymentRef || '—'}</td>
+                        <td className="px-4 py-3 text-right font-black text-emerald-700 tabular-nums">₹{t.amount.toLocaleString('en-IN')}</td>
+                        <td className="px-4 py-3 text-center"><button onClick={() => handleDeleteTransaction(t.id)} className="p-1.5 text-slate-400 hover:text-rose-600"><Trash2 size={14}/></button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {activeTab === 'JOURNAL' && (
+              <div className="p-6 space-y-6">
+                <div className="bg-violet-50/60 border border-violet-200 rounded-2xl p-5 space-y-4">
+                  <h3 className="text-xs font-black uppercase tracking-widest text-violet-800 flex items-center gap-2"><FileText size={16}/> New Journal Voucher (Dr / Cr Adjustment)</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Debit Ledger (Dr)</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={journalDrAccount} onChange={e => setJournalDrAccount(e.target.value)} placeholder="e.g. Depreciation, Bad Debts" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Credit Ledger (Cr)</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={journalCrAccount} onChange={e => setJournalCrAccount(e.target.value)} placeholder="e.g. Accumulated Depreciation" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Date</label>
+                      <input type="date" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={journalDate} onChange={e => setJournalDate(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Amount (₹)</label>
+                      <input type="number" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-black bg-white" placeholder="0" value={journalAmount} onChange={e => setJournalAmount(e.target.value)} />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="text-[9px] font-black uppercase text-slate-500">Narration</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-semibold bg-white" placeholder="Adjustment reason..." value={journalNote} onChange={e => setJournalNote(e.target.value)} />
+                    </div>
+                  </div>
+                  <button onClick={handlePostJournal} className="px-6 py-3 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow">Post Journal Entry</button>
+                </div>
+
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] border-b">
+                    <tr><th className="px-4 py-3">Date</th><th className="px-4 py-3">Dr / Cr Entry</th><th className="px-4 py-3 text-right">Amount</th><th className="px-4 py-3 text-center">Action</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {data.transactions.filter(t => t.voucherType === 'JOURNAL' || t.category === 'Journal').map(t => (
+                      <tr key={t.id}>
+                        <td className="px-4 py-3 font-bold text-slate-600">{new Date(t.date).toLocaleDateString('en-IN')}</td>
+                        <td className="px-4 py-3 font-bold text-slate-800">{t.description}</td>
+                        <td className="px-4 py-3 text-right font-black text-violet-700 tabular-nums">₹{t.amount.toLocaleString('en-IN')}</td>
+                        <td className="px-4 py-3 text-center"><button onClick={() => handleDeleteTransaction(t.id)} className="p-1.5 text-slate-400 hover:text-rose-600"><Trash2 size={14}/></button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {activeTab === 'PDC' && (
+              <div className="p-6 space-y-6">
+                <div className="bg-amber-50/60 border border-amber-200 rounded-2xl p-5 space-y-4">
+                  <h3 className="text-xs font-black uppercase tracking-widest text-amber-800 flex items-center gap-2"><CreditCard size={16}/> Register Post-Dated Cheque (PDC)</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Type</label>
+                      <select className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={pdcDirection} onChange={e => { setPdcDirection(e.target.value as 'RECEIVABLE' | 'PAYABLE'); setPdcPartyId(''); }}>
+                        <option value="RECEIVABLE">Received (Inward)</option>
+                        <option value="PAYABLE">Issued (Outward)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Link Party</label>
+                      <select className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={pdcPartyId} onChange={e => setPdcPartyId(e.target.value)}>
+                        <option value="">Manual Name...</option>
+                        {(pdcDirection === 'RECEIVABLE' ? data.customers : data.suppliers).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      </select>
+                    </div>
+                    {!pdcPartyId && (
+                      <div>
+                        <label className="text-[9px] font-black uppercase text-slate-500">Party Name</label>
+                        <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" placeholder="Party name" value={pdcPartyName} onChange={e => setPdcPartyName(e.target.value)} />
+                      </div>
+                    )}
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Bank Name</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" placeholder="HDFC / SBI..." value={pdcBankName} onChange={e => setPdcBankName(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Cheque No</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold uppercase bg-white" placeholder="000123" value={pdcChequeNo} onChange={e => setPdcChequeNo(e.target.value.toUpperCase())} />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Cheque Date</label>
+                      <input type="date" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-bold bg-white" value={pdcChequeDate} onChange={e => setPdcChequeDate(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Amount (₹)</label>
+                      <input type="number" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-black bg-white" placeholder="0" value={pdcAmount} onChange={e => setPdcAmount(e.target.value)} />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="text-[9px] font-black uppercase text-slate-500">Remarks</label>
+                      <input type="text" className="w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-semibold bg-white" placeholder="Optional note" value={pdcRemarks} onChange={e => setPdcRemarks(e.target.value)} />
+                    </div>
+                  </div>
+                  <button onClick={handleAddPdc} className="px-6 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow">Add Cheque to PDC Register</button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {(['ALL', 'PENDING', 'CLEARED', 'BOUNCED'] as const).map(st => (
+                    <button key={st} onClick={() => setPdcStatusFilter(st)} className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase ${pdcStatusFilter === st ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-500'}`}>{st}</button>
+                  ))}
+                </div>
+
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] border-b">
+                    <tr><th className="px-4 py-3">Chq Date</th><th className="px-4 py-3">Party / Bank</th><th className="px-4 py-3">Chq #</th><th className="px-4 py-3 text-right">Amount</th><th className="px-4 py-3 text-center">Status</th><th className="px-4 py-3 text-center">Actions</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(data.pdcEntries || []).filter(p => pdcStatusFilter === 'ALL' || p.status === pdcStatusFilter).map(p => (
+                      <tr key={p.id}>
+                        <td className="px-4 py-3 font-bold text-slate-700 tabular-nums">{p.chequeDate}</td>
+                        <td className="px-4 py-3"><p className="font-black text-slate-800">{p.partyName}</p><p className="text-[9px] text-slate-400 font-bold uppercase">{p.bankName} • {p.direction}</p></td>
+                        <td className="px-4 py-3 font-black text-indigo-700">{p.chequeNo}</td>
+                        <td className="px-4 py-3 text-right font-black tabular-nums">₹{p.amount.toLocaleString('en-IN')}</td>
+                        <td className="px-4 py-3 text-center">
+                          <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${p.status === 'CLEARED' ? 'bg-emerald-50 text-emerald-700' : p.status === 'BOUNCED' ? 'bg-rose-50 text-rose-700' : 'bg-amber-50 text-amber-700'}`}>{p.status}</span>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex justify-center gap-1">
+                            {p.status === 'PENDING' && (
+                              <>
+                                <button onClick={() => handlePdcAction(p, 'CLEAR')} className="px-2 py-1 bg-emerald-600 text-white rounded text-[9px] font-black uppercase">Clear</button>
+                                <button onClick={() => handlePdcAction(p, 'BOUNCE')} className="px-2 py-1 bg-rose-600 text-white rounded text-[9px] font-black uppercase">Bounce</button>
+                              </>
+                            )}
+                            <button onClick={() => handlePdcAction(p, 'DELETE')} className="p-1 text-slate-400 hover:text-rose-600"><Trash2 size={13}/></button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>

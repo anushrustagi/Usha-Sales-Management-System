@@ -1,8 +1,18 @@
 
 import React, { useMemo, useState, useEffect } from 'react';
 import { AppData, Invoice, Transaction } from '../types';
-import { FileText, ArrowRightLeft, Landmark, DollarSign, Wallet, Printer, ShieldCheck, ChevronRight, Activity, TrendingUp, TrendingDown, FileSpreadsheet, X, Eye, Calculator, LayoutDashboard, Scale, Briefcase } from 'lucide-react';
+import { FileText, ArrowRightLeft, Landmark, DollarSign, Wallet, Printer, ShieldCheck, ChevronRight, Activity, TrendingUp, TrendingDown, FileSpreadsheet, X, Eye, Calculator, LayoutDashboard, Scale, Briefcase, BookOpen, Clock, Search, CheckCircle2, AlertCircle } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import {
+  AgingBucket,
+  buildAgingReport,
+  buildCashAndBankBooks,
+  buildDayBook,
+  buildFinancialYearOptions,
+  buildTrialBalance,
+  DayBookEntry,
+  isDateInRange
+} from '../services/tallyEngine';
 
 interface AccountingProps {
   data: AppData;
@@ -10,7 +20,7 @@ interface AccountingProps {
 }
 
 type DrillDownView = 'REVENUE' | 'PURCHASES' | 'EXPENSES' | 'PROFIT' | 'COLLECTED' | 'GIVEN' | null;
-type ReportTab = 'GENERAL' | 'PL' | 'BALANCE_SHEET' | 'GST';
+type ReportTab = 'GENERAL' | 'PL' | 'BALANCE_SHEET' | 'GST' | 'DAY_BOOK' | 'TRIAL_BALANCE' | 'CASH_BANK' | 'AGING';
 
 interface UnifiedLedgerEntry {
   id: string;
@@ -30,26 +40,53 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
   const [gstSlabSide, setGstSlabSide] = useState<'SALES' | 'PURCHASES'>('SALES');
   const [ledgerDateFrom, setLedgerDateFrom] = useState('');
   const [ledgerDateTo, setLedgerDateTo] = useState('');
+  const [selectedFy, setSelectedFy] = useState('ALL');
+  const [dayBookType, setDayBookType] = useState<string>('ALL');
+  const [dayBookSearch, setDayBookSearch] = useState('');
+  const [cashBankTab, setCashBankTab] = useState<'CASH' | 'BANK'>('CASH');
+  const [agingSide, setAgingSide] = useState<'RECEIVABLE' | 'PAYABLE'>('RECEIVABLE');
+  const [agingBucketFilter, setAgingBucketFilter] = useState<AgingBucket | 'ALL'>('ALL');
+
+  const fyOptions = useMemo(
+    () => buildFinancialYearOptions(data.invoices, data.transactions),
+    [data.invoices, data.transactions]
+  );
+
+  const handleSelectFy = (fyId: string) => {
+    setSelectedFy(fyId);
+    const opt = fyOptions.find(o => o.id === fyId);
+    if (!opt || fyId === 'ALL') {
+      setLedgerDateFrom('');
+      setLedgerDateTo('');
+    } else {
+      setLedgerDateFrom(opt.startDate);
+      setLedgerDateTo(opt.endDate);
+    }
+  };
 
   const applyDatePreset = (preset: 'ALL' | 'THIS_MONTH' | 'LAST_MONTH' | 'THIS_QTR' | 'THIS_FY') => {
     const now = new Date();
     const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     if (preset === 'ALL') {
+      setSelectedFy('ALL');
       setLedgerDateFrom('');
       setLedgerDateTo('');
       return;
     }
     if (preset === 'THIS_MONTH') {
+      setSelectedFy('CUSTOM');
       setLedgerDateFrom(fmt(new Date(now.getFullYear(), now.getMonth(), 1)));
       setLedgerDateTo(fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0)));
       return;
     }
     if (preset === 'LAST_MONTH') {
+      setSelectedFy('CUSTOM');
       setLedgerDateFrom(fmt(new Date(now.getFullYear(), now.getMonth() - 1, 1)));
       setLedgerDateTo(fmt(new Date(now.getFullYear(), now.getMonth(), 0)));
       return;
     }
     if (preset === 'THIS_QTR') {
+      setSelectedFy('CUSTOM');
       const qStart = Math.floor(now.getMonth() / 3) * 3;
       setLedgerDateFrom(fmt(new Date(now.getFullYear(), qStart, 1)));
       setLedgerDateTo(fmt(new Date(now.getFullYear(), qStart + 3, 0)));
@@ -57,20 +94,13 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
     }
     if (preset === 'THIS_FY') {
       const fyStartYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+      setSelectedFy(`${fyStartYear}-${String((fyStartYear + 1) % 100).padStart(2, '0')}`);
       setLedgerDateFrom(fmt(new Date(fyStartYear, 3, 1)));
       setLedgerDateTo(fmt(new Date(fyStartYear + 1, 2, 31)));
     }
   };
 
-  const isInLedgerRange = (dateStr: string) => {
-    if (!ledgerDateFrom && !ledgerDateTo) return true;
-    const d = new Date(dateStr);
-    if (Number.isNaN(d.getTime())) return false;
-    const dayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    if (ledgerDateFrom && dayKey < ledgerDateFrom) return false;
-    if (ledgerDateTo && dayKey > ledgerDateTo) return false;
-    return true;
-  };
+  const isInLedgerRange = (dateStr: string) => isDateInRange(dateStr, ledgerDateFrom, ledgerDateTo);
 
   const periodLabel = useMemo(() => {
     if (!ledgerDateFrom && !ledgerDateTo) return 'All Time';
@@ -95,19 +125,77 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
     [data.transactions, ledgerDateFrom, ledgerDateTo]
   );
 
-  const stats = useMemo(() => {
-    const revenue = filteredLedgerInvoices.filter(i => i.type === 'SALE').reduce((acc, i) => acc + i.grandTotal, 0);
-    const purchases = filteredLedgerInvoices.filter(i => i.type === 'PURCHASE').reduce((acc, i) => acc + i.grandTotal, 0);
-    const expenses = filteredLedgerTransactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').reduce((acc, t) => acc + t.amount, 0);
-    const profit = revenue - purchases - expenses;
+  const isExpenseTx = (t: Transaction) =>
+    t.type === 'DEBIT' &&
+    t.category !== 'Purchase' &&
+    t.category !== 'Contra' &&
+    t.category !== 'Journal' &&
+    t.voucherType !== 'CONTRA' &&
+    t.voucherType !== 'JOURNAL';
 
-    const stockValue = data.products.reduce((acc, p) => acc + (p.stock * p.purchasePrice), 0);
+  const stats = useMemo(() => {
+    const grossSales = filteredLedgerInvoices
+      .filter(i => i.type === 'SALE' && i.subType !== 'CREDIT_NOTE' && i.subType !== 'PROFORMA_INVOICE')
+      .reduce((acc, i) => acc + i.grandTotal, 0);
+    const salesReturns = filteredLedgerInvoices
+      .filter(i => i.subType === 'CREDIT_NOTE')
+      .reduce((acc, i) => acc + i.grandTotal, 0);
+    const revenue = Math.round((grossSales - salesReturns) * 100) / 100;
+
+    const grossPurchases = filteredLedgerInvoices
+      .filter(i => i.type === 'PURCHASE' && i.subType !== 'DEBIT_NOTE' && i.subType !== 'PROFORMA_INVOICE')
+      .reduce((acc, i) => acc + i.grandTotal, 0);
+    const purchaseReturns = filteredLedgerInvoices
+      .filter(i => i.subType === 'DEBIT_NOTE')
+      .reduce((acc, i) => acc + i.grandTotal, 0);
+    const purchases = Math.round((grossPurchases - purchaseReturns) * 100) / 100;
+
+    const expenses = filteredLedgerTransactions.filter(isExpenseTx).reduce((acc, t) => acc + t.amount, 0);
+    const profit = Math.round((revenue - purchases - expenses) * 100) / 100;
+
+    const stockValue = data.products.reduce((acc, p) => acc + Math.max(0, p.stock) * (p.purchasePrice || p.salePrice || 0), 0);
     const debtors = data.customers.reduce((acc, c) => acc + Math.max(0, c.outstandingBalance), 0);
     const creditors = data.suppliers.reduce((acc, s) => acc + Math.max(0, s.outstandingBalance), 0);
-    const netCash = data.transactions.reduce((acc, t) => acc + (t.type === 'CREDIT' ? t.amount : -t.amount), 0);
+    const netCash = data.transactions
+      .filter(t => t.voucherType !== 'CONTRA' && t.category !== 'Contra' && t.voucherType !== 'JOURNAL' && t.category !== 'Journal')
+      .reduce((acc, t) => acc + (t.type === 'CREDIT' ? t.amount : -t.amount), 0);
 
-    return { revenue, purchases, expenses, profit, stockValue, debtors, creditors, netCash };
+    return { revenue, grossSales, salesReturns, purchases, grossPurchases, purchaseReturns, expenses, profit, stockValue, debtors, creditors, netCash };
   }, [filteredLedgerInvoices, filteredLedgerTransactions, data.products, data.customers, data.suppliers, data.transactions]);
+
+  const dayBookEntries = useMemo(
+    () => buildDayBook(filteredLedgerInvoices, filteredLedgerTransactions),
+    [filteredLedgerInvoices, filteredLedgerTransactions]
+  );
+
+  const filteredDayBook = useMemo(() => {
+    const q = dayBookSearch.trim().toLowerCase();
+    return dayBookEntries.filter(e => {
+      if (dayBookType !== 'ALL' && e.voucherType !== dayBookType) return false;
+      if (q && !e.particulars.toLowerCase().includes(q) && !e.voucherNo.toLowerCase().includes(q) && !(e.ref || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [dayBookEntries, dayBookType, dayBookSearch]);
+
+  const trialBalance = useMemo(
+    () => buildTrialBalance(data, filteredLedgerInvoices, filteredLedgerTransactions),
+    [data, filteredLedgerInvoices, filteredLedgerTransactions]
+  );
+
+  const cashAndBank = useMemo(
+    () => buildCashAndBankBooks(filteredLedgerTransactions),
+    [filteredLedgerTransactions]
+  );
+
+  const agingReport = useMemo(
+    () => buildAgingReport(data.invoices, agingSide),
+    [data.invoices, agingSide]
+  );
+
+  const filteredAgingBills = useMemo(
+    () => (agingBucketFilter === 'ALL' ? agingReport.bills : agingReport.bills.filter(b => b.bucket === agingBucketFilter)),
+    [agingReport.bills, agingBucketFilter]
+  );
 
   const handlePrintLedger = () => {
     setTimeout(() => {
@@ -141,18 +229,20 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
   }, [data.invoices]);
 
   const gstSummaryData = useMemo(() => {
-    const filterByPeriod = (type: 'SALE' | 'PURCHASE') =>
-      data.invoices.filter(i => {
-        const d = new Date(i.date);
-        return i.type === type && d.getMonth() === gstMonth && d.getFullYear() === gstYear;
-      });
+    const inPeriod = (i: Invoice) => {
+      if (i.subType === 'PROFORMA_INVOICE') return false;
+      const d = new Date(i.date);
+      return d.getMonth() === gstMonth && d.getFullYear() === gstYear;
+    };
 
-    const sales = filterByPeriod('SALE');
-    const purchases = filterByPeriod('PURCHASE');
+    const sales = data.invoices.filter(i => inPeriod(i) && i.type === 'SALE' && i.subType !== 'CREDIT_NOTE');
+    const creditNotes = data.invoices.filter(i => inPeriod(i) && i.subType === 'CREDIT_NOTE');
+    const purchases = data.invoices.filter(i => inPeriod(i) && i.type === 'PURCHASE' && i.subType !== 'DEBIT_NOTE');
+    const debitNotes = data.invoices.filter(i => inPeriod(i) && i.subType === 'DEBIT_NOTE');
 
     const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 
-    const buildSlabSummary = (invs: Invoice[]) => {
+    const buildSlabSummary = (invs: Invoice[], returns: Invoice[] = []) => {
       const baseSlabs = [5, 12, 18, 28];
       const map = new Map<number, { rate: number; taxable: number; cgst: number; sgst: number; igst: number; totalTax: number; gross: number; lineCount: number }>();
 
@@ -160,27 +250,32 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
         map.set(rate, { rate, taxable: 0, cgst: 0, sgst: 0, igst: 0, totalTax: 0, gross: 0, lineCount: 0 });
       });
 
-      invs.forEach(inv => {
-        inv.items.forEach(item => {
-          const rate = getItemEffectiveRate(item);
-          const taxable = getItemTaxable(item);
-          const cgst = Number(item.cgst) || 0;
-          const sgst = Number(item.sgst) || 0;
-          const igst = Number(item.igst) || 0;
-          const totalTax = cgst + sgst + igst;
-          const gross = taxable + totalTax;
+      const applyList = (list: Invoice[], sign: 1 | -1) => {
+        list.forEach(inv => {
+          inv.items.forEach(item => {
+            const rate = getItemEffectiveRate(item);
+            const taxable = getItemTaxable(item) * sign;
+            const cgst = (Number(item.cgst) || 0) * sign;
+            const sgst = (Number(item.sgst) || 0) * sign;
+            const igst = (Number(item.igst) || 0) * sign;
+            const totalTax = cgst + sgst + igst;
+            const gross = taxable + totalTax;
 
-          const existing = map.get(rate) || { rate, taxable: 0, cgst: 0, sgst: 0, igst: 0, totalTax: 0, gross: 0, lineCount: 0 };
-          existing.taxable += taxable;
-          existing.cgst += cgst;
-          existing.sgst += sgst;
-          existing.igst += igst;
-          existing.totalTax += totalTax;
-          existing.gross += gross;
-          existing.lineCount += 1;
-          map.set(rate, existing);
+            const existing = map.get(rate) || { rate, taxable: 0, cgst: 0, sgst: 0, igst: 0, totalTax: 0, gross: 0, lineCount: 0 };
+            existing.taxable += taxable;
+            existing.cgst += cgst;
+            existing.sgst += sgst;
+            existing.igst += igst;
+            existing.totalTax += totalTax;
+            existing.gross += gross;
+            existing.lineCount += 1;
+            map.set(rate, existing);
+          });
         });
-      });
+      };
+
+      applyList(invs, 1);
+      applyList(returns, -1);
 
       const rows = Array.from(map.values())
         .sort((a, b) => a.rate - b.rate)
@@ -210,8 +305,8 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
       return { rows, totals };
     };
 
-    const outwardSlabs = buildSlabSummary(sales);
-    const inwardSlabs = buildSlabSummary(purchases);
+    const outwardSlabs = buildSlabSummary(sales, creditNotes);
+    const inwardSlabs = buildSlabSummary(purchases, debitNotes);
 
     const allRates = Array.from(new Set([
       ...outwardSlabs.rows.map(r => r.rate),
@@ -233,16 +328,20 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
       };
     });
 
-    const calcTotals = (invs: Invoice[]) => {
+    const calcTotals = (invs: Invoice[], returns: Invoice[] = []) => {
       let taxable = 0, cgst = 0, sgst = 0, igst = 0;
-      invs.forEach(inv => {
-        inv.items.forEach(item => {
-          taxable += getItemTaxable(item);
-          cgst += Number(item.cgst) || 0;
-          sgst += Number(item.sgst) || 0;
-          igst += Number(item.igst) || 0;
+      const apply = (list: Invoice[], sign: 1 | -1) => {
+        list.forEach(inv => {
+          inv.items.forEach(item => {
+            taxable += getItemTaxable(item) * sign;
+            cgst += (Number(item.cgst) || 0) * sign;
+            sgst += (Number(item.sgst) || 0) * sign;
+            igst += (Number(item.igst) || 0) * sign;
+          });
         });
-      });
+      };
+      apply(invs, 1);
+      apply(returns, -1);
       taxable = round2(taxable);
       cgst = round2(cgst);
       sgst = round2(sgst);
@@ -250,21 +349,53 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
       return { taxable, cgst, sgst, igst, totalTax: round2(cgst + sgst + igst), total: round2(taxable + cgst + sgst + igst) };
     };
 
+    // HSN Summary (Outward Sales minus Credit Notes)
+    const hsnMap = new Map<string, { hsn: string; rate: number; qty: number; taxable: number; cgst: number; sgst: number; igst: number; total: number }>();
+    const addHsn = (list: Invoice[], sign: 1 | -1) => {
+      list.forEach(inv => {
+        inv.items.forEach(item => {
+          const hsn = (item.hsn || 'UNCLASSIFIED').trim() || 'UNCLASSIFIED';
+          const rate = getItemEffectiveRate(item);
+          const key = `${hsn}__${rate}`;
+          const taxable = getItemTaxable(item) * sign;
+          const cgst = (Number(item.cgst) || 0) * sign;
+          const sgst = (Number(item.sgst) || 0) * sign;
+          const igst = (Number(item.igst) || 0) * sign;
+          const cur = hsnMap.get(key) || { hsn, rate, qty: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, total: 0 };
+          cur.qty = round2(cur.qty + (Number(item.quantity) || 0) * sign);
+          cur.taxable = round2(cur.taxable + taxable);
+          cur.cgst = round2(cur.cgst + cgst);
+          cur.sgst = round2(cur.sgst + sgst);
+          cur.igst = round2(cur.igst + igst);
+          cur.total = round2(cur.total + taxable + cgst + sgst + igst);
+          hsnMap.set(key, cur);
+        });
+      });
+    };
+    addHsn(sales, 1);
+    addHsn(creditNotes, -1);
+    const hsnSummary = Array.from(hsnMap.values()).sort((a, b) => a.hsn.localeCompare(b.hsn));
+
     const b2b = sales.filter(i => !!i.partyGstin);
     const b2c = sales.filter(i => !i.partyGstin);
 
     return {
       sales,
+      creditNotes,
       purchases,
+      debitNotes,
       b2bCount: b2b.length,
       b2cCount: b2c.length,
       b2bStats: calcTotals(b2b),
       b2cStats: calcTotals(b2c),
-      outward: calcTotals(sales),
-      inward: calcTotals(purchases),
+      creditNoteStats: calcTotals(creditNotes),
+      debitNoteStats: calcTotals(debitNotes),
+      outward: calcTotals(sales, creditNotes),
+      inward: calcTotals(purchases, debitNotes),
       outwardSlabs,
       inwardSlabs,
-      netBySlab
+      netBySlab,
+      hsnSummary
     };
   }, [data.invoices, gstMonth, gstYear]);
 
@@ -346,26 +477,133 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
 
       const lineRegister = [
         ...buildRegisterRows(gstSummaryData.sales, 'Sale'),
-        ...buildRegisterRows(gstSummaryData.purchases, 'Purchase')
+        ...buildRegisterRows(gstSummaryData.creditNotes, 'Credit Note (Sale Return)'),
+        ...buildRegisterRows(gstSummaryData.purchases, 'Purchase'),
+        ...buildRegisterRows(gstSummaryData.debitNotes, 'Debit Note (Purchase Return)')
+      ];
+
+      const hsnRows = gstSummaryData.hsnSummary.map(r => ({
+        'HSN Code': r.hsn,
+        'GST Rate (%)': r.rate,
+        'Net Qty': r.qty,
+        'Taxable Value (₹)': r.taxable,
+        'CGST (₹)': r.cgst,
+        'SGST (₹)': r.sgst,
+        'IGST (₹)': r.igst,
+        'Total Value (₹)': r.total
+      }));
+
+      const cdnrRows = [
+        ...gstSummaryData.creditNotes.map(inv => ({
+          'Note Type': 'Credit Note (Sale Return)',
+          'Voucher No': inv.invoiceNo,
+          'Against Invoice': inv.againstInvoiceNo || '',
+          'Date': new Date(inv.date).toLocaleDateString('en-IN'),
+          'Party': inv.partyName,
+          'GSTIN': inv.partyGstin || 'B2C',
+          'Taxable (₹)': inv.subTotal,
+          'GST (₹)': inv.totalGst,
+          'Total (₹)': inv.grandTotal
+        })),
+        ...gstSummaryData.debitNotes.map(inv => ({
+          'Note Type': 'Debit Note (Purchase Return)',
+          'Voucher No': inv.invoiceNo,
+          'Against Invoice': inv.againstInvoiceNo || '',
+          'Date': new Date(inv.date).toLocaleDateString('en-IN'),
+          'Party': inv.partyName,
+          'GSTIN': inv.partyGstin || 'Unregistered',
+          'Taxable (₹)': inv.subTotal,
+          'GST (₹)': inv.totalGst,
+          'Total (₹)': inv.grandTotal
+        }))
       ];
 
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(formatSlabSheet(gstSummaryData.outwardSlabs)), 'Outward GST (Sales)');
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(formatSlabSheet(gstSummaryData.inwardSlabs)), 'Inward GST (Purchases)');
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(netRows), 'Net GST Summary');
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(hsnRows), 'HSN Summary');
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(cdnrRows), 'CDNR Notes');
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(lineRegister), 'Invoice Line Register');
       XLSX.writeFile(workbook, `${fileName}.xlsx`);
       return;
     }
 
+    if (activeReport === 'DAY_BOOK') {
+      const rows = filteredDayBook.map(e => ({
+        Date: new Date(e.date).toLocaleDateString('en-IN'),
+        'Voucher Type': e.voucherType,
+        'Voucher No': e.voucherNo,
+        Particulars: e.particulars,
+        Mode: e.mode || '',
+        'Txn Ref': e.ref || '',
+        'Debit (₹)': e.debit,
+        'Credit (₹)': e.credit
+      }));
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(rows), 'Day Book');
+      XLSX.writeFile(workbook, `Day_Book_${ledgerDateFrom || 'All'}_${ledgerDateTo || 'Now'}.xlsx`);
+      return;
+    }
+
+    if (activeReport === 'TRIAL_BALANCE') {
+      const rows = trialBalance.rows.map(r => ({
+        Group: r.group,
+        Ledger: r.ledger,
+        'Debit (₹)': r.debit,
+        'Credit (₹)': r.credit
+      }));
+      rows.push({
+        Group: 'TOTAL',
+        Ledger: '',
+        'Debit (₹)': trialBalance.totalDebit,
+        'Credit (₹)': trialBalance.totalCredit
+      });
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(rows), 'Trial Balance');
+      XLSX.writeFile(workbook, `Trial_Balance_${selectedFy || 'All'}.xlsx`);
+      return;
+    }
+
+    if (activeReport === 'CASH_BANK') {
+      const formatBook = (list: typeof cashAndBank.cashEntries) =>
+        list.map(e => ({
+          Date: new Date(e.date).toLocaleDateString('en-IN'),
+          Particulars: e.particulars,
+          Ref: e.ref,
+          Mode: e.mode,
+          'Inflow (₹)': e.inflow,
+          'Outflow (₹)': e.outflow,
+          'Running Balance (₹)': e.runningBalance
+        }));
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(formatBook(cashAndBank.cashEntries)), 'Cash Book');
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(formatBook(cashAndBank.bankEntries)), 'Bank & UPI Book');
+      XLSX.writeFile(workbook, `Cash_Bank_Book_${ledgerDateFrom || 'All'}_${ledgerDateTo || 'Now'}.xlsx`);
+      return;
+    }
+
+    if (activeReport === 'AGING') {
+      const rows = filteredAgingBills.map(b => ({
+        'Invoice No': b.invoiceNo,
+        Date: new Date(b.date).toLocaleDateString('en-IN'),
+        Party: b.partyName,
+        'Age (Days)': b.ageDays,
+        Bucket: b.bucket,
+        'Bill Total (₹)': b.grandTotal,
+        'Paid (₹)': b.amountPaid,
+        'Due Amount (₹)': b.dueAmount
+      }));
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(rows), `${agingSide}_Aging`);
+      XLSX.writeFile(workbook, `Bills_${agingSide}_Aging.xlsx`);
+      return;
+    }
+
     if (activeReport === 'PL') {
-      const expenseCats = Array.from(new Set(filteredLedgerTransactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').map(t => t.category)));
+      const expenseCats = Array.from(new Set(filteredLedgerTransactions.filter(isExpenseTx).map(t => t.category)));
       const plRows = [
-        { Section: 'Operating Revenue', Item: 'Sales Income', 'Amount (₹)': stats.revenue },
-        { Section: 'COGS', Item: 'Purchases', 'Amount (₹)': -stats.purchases },
+        { Section: 'Operating Revenue', Item: 'Sales Income (Net of Returns)', 'Amount (₹)': stats.revenue },
+        { Section: 'COGS', Item: 'Purchases (Net of Returns)', 'Amount (₹)': -stats.purchases },
         ...expenseCats.map(cat => ({
           Section: 'Indirect Expenses',
           Item: cat,
-          'Amount (₹)': -filteredLedgerTransactions.filter(t => t.category === cat && t.type === 'DEBIT').reduce((acc, t) => acc + t.amount, 0)
+          'Amount (₹)': -filteredLedgerTransactions.filter(t => isExpenseTx(t) && t.category === cat).reduce((acc, t) => acc + t.amount, 0)
         })),
         { Section: 'Bottom Line', Item: `Net Profit / Surplus (${periodLabel})`, 'Amount (₹)': stats.profit }
       ];
@@ -397,9 +635,9 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
       if (a.invoiceNo && b.invoiceNo) return b.invoiceNo.localeCompare(a.invoiceNo, undefined, { numeric: true });
       return 0;
     };
-    if (detailView === 'REVENUE') return filteredLedgerInvoices.filter(i => i.type === 'SALE').slice().sort(byDateDesc);
-    if (detailView === 'PURCHASES') return filteredLedgerInvoices.filter(i => i.type === 'PURCHASE').slice().sort(byDateDesc);
-    if (detailView === 'EXPENSES') return filteredLedgerTransactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').slice().sort(byDateDesc);
+    if (detailView === 'REVENUE') return filteredLedgerInvoices.filter(i => i.type === 'SALE' && i.subType !== 'PROFORMA_INVOICE').slice().sort(byDateDesc);
+    if (detailView === 'PURCHASES') return filteredLedgerInvoices.filter(i => i.type === 'PURCHASE' && i.subType !== 'PROFORMA_INVOICE').slice().sort(byDateDesc);
+    if (detailView === 'EXPENSES') return filteredLedgerTransactions.filter(isExpenseTx).slice().sort(byDateDesc);
     
     if (detailView === 'COLLECTED') {
       const entries: UnifiedLedgerEntry[] = [];
@@ -438,16 +676,20 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
         }
       `}</style>
 
-      <div className="flex flex-col md:flex-row justify-between items-center gap-6 no-print">
-         <div className="flex bg-white p-1.5 rounded-[1.5rem] border border-slate-200 shadow-sm">
-            <button onClick={() => setActiveReport('GENERAL')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'GENERAL' ? 'bg-slate-900 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>Transactions</button>
-            <button onClick={() => setActiveReport('PL')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'PL' ? 'bg-blue-600 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>Profit & Loss</button>
-            <button onClick={() => setActiveReport('BALANCE_SHEET')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'BALANCE_SHEET' ? 'bg-emerald-600 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>Balance Sheet</button>
-            <button onClick={() => setActiveReport('GST')} className={`px-8 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'GST' ? 'bg-amber-500 text-white shadow-xl' : 'text-slate-500 hover:text-slate-800'}`}>GST Reports</button>
+      <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4 no-print">
+         <div className="flex flex-wrap bg-white p-1.5 rounded-[1.5rem] border border-slate-200 shadow-sm gap-1">
+            <button onClick={() => setActiveReport('GENERAL')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'GENERAL' ? 'bg-slate-900 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>Transactions</button>
+            <button onClick={() => setActiveReport('DAY_BOOK')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'DAY_BOOK' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>Day Book</button>
+            <button onClick={() => setActiveReport('TRIAL_BALANCE')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'TRIAL_BALANCE' ? 'bg-violet-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>Trial Bal.</button>
+            <button onClick={() => setActiveReport('CASH_BANK')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'CASH_BANK' ? 'bg-teal-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>Cash / Bank</button>
+            <button onClick={() => setActiveReport('AGING')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'AGING' ? 'bg-rose-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>Aging</button>
+            <button onClick={() => setActiveReport('PL')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'PL' ? 'bg-blue-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>P &amp; L</button>
+            <button onClick={() => setActiveReport('BALANCE_SHEET')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'BALANCE_SHEET' ? 'bg-emerald-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>Balance Sheet</button>
+            <button onClick={() => setActiveReport('GST')} className={`px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${activeReport === 'GST' ? 'bg-amber-500 text-white shadow-lg' : 'text-slate-500 hover:text-slate-800'}`}>GST</button>
          </div>
-         <div className="flex gap-4">
-            <button onClick={exportToExcel} className="px-6 py-4 bg-emerald-50 text-emerald-600 text-[10px] font-black rounded-2xl uppercase tracking-widest border border-emerald-100 hover:bg-emerald-600 hover:text-white transition-all shadow-sm flex items-center gap-2"><FileSpreadsheet size={18} /> Export .xlsx</button>
-            <button onClick={handlePrintLedger} className="px-6 py-4 bg-white border-2 border-slate-100 hover:border-slate-200 rounded-2xl text-[10px] font-black text-slate-700 transition-all flex items-center gap-3 uppercase tracking-widest shadow-sm"><Printer size={18} className="text-blue-600" /> Print Report</button>
+         <div className="flex gap-3 shrink-0">
+            <button onClick={exportToExcel} className="px-5 py-3 bg-emerald-50 text-emerald-600 text-[10px] font-black rounded-2xl uppercase tracking-widest border border-emerald-100 hover:bg-emerald-600 hover:text-white transition-all shadow-sm flex items-center gap-2"><FileSpreadsheet size={16} /> Export .xlsx</button>
+            <button onClick={handlePrintLedger} className="px-5 py-3 bg-white border-2 border-slate-100 hover:border-slate-200 rounded-2xl text-[10px] font-black text-slate-700 transition-all flex items-center gap-2 uppercase tracking-widest shadow-sm"><Printer size={16} className="text-blue-600" /> Print</button>
          </div>
       </div>
 
@@ -461,21 +703,31 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
               </div>
               <div className="text-right">
                  <h2 className="text-2xl font-black uppercase tracking-widest text-slate-400">
-                    {activeReport === 'PL' ? 'Profit & Loss Statement' : activeReport === 'BALANCE_SHEET' ? 'Balance Sheet Snapshot' : activeReport === 'GST' ? 'GST Filing Summaries' : 'General Ledger Audit'}
+                    {activeReport === 'PL' ? 'Profit & Loss Statement' : activeReport === 'BALANCE_SHEET' ? 'Balance Sheet Snapshot' : activeReport === 'GST' ? 'GST Filing Summaries' : activeReport === 'DAY_BOOK' ? 'Tally Day Book' : activeReport === 'TRIAL_BALANCE' ? 'Trial Balance' : activeReport === 'CASH_BANK' ? (cashBankTab === 'CASH' ? 'Cash Book' : 'Bank / UPI Book') : activeReport === 'AGING' ? `Bills ${agingSide === 'RECEIVABLE' ? 'Receivable' : 'Payable'} Aging` : 'General Ledger Audit'}
                  </h2>
                  <p className="text-[10px] font-black text-slate-500 uppercase mt-2">
-                   {activeReport === 'GST' ? `${new Date(gstYear, gstMonth).toLocaleString('default', { month: 'long' })} ${gstYear}` : activeReport === 'BALANCE_SHEET' ? `As of ${new Date().toLocaleDateString('en-IN')}` : `Period: ${periodLabel}`}
+                   {activeReport === 'GST' ? `${new Date(gstYear, gstMonth).toLocaleString('default', { month: 'long' })} ${gstYear}` : activeReport === 'BALANCE_SHEET' || activeReport === 'AGING' ? `As of ${new Date().toLocaleDateString('en-IN')}` : `Period: ${periodLabel}`}
                  </p>
               </div>
            </div>
         </div>
 
-        {(activeReport === 'GENERAL' || activeReport === 'PL') && (
+        {(activeReport === 'GENERAL' || activeReport === 'PL' || activeReport === 'DAY_BOOK' || activeReport === 'TRIAL_BALANCE' || activeReport === 'CASH_BANK') && (
           <div className="mb-6 bg-white px-5 py-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3 no-print">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 mr-1">Period:</span>
+              <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">FY:</span>
+              <select
+                value={selectedFy}
+                onChange={e => handleSelectFy(e.target.value)}
+                className="bg-slate-900 text-white rounded-xl px-3 py-1.5 text-[10px] font-black uppercase tracking-wider outline-none"
+              >
+                {fyOptions.map(fy => (
+                  <option key={fy.id} value={fy.id}>{fy.label}</option>
+                ))}
+                {selectedFy === 'CUSTOM' && <option value="CUSTOM">Custom Range</option>}
+              </select>
               {([
-                { id: 'ALL', label: 'All Time' },
+                { id: 'ALL', label: 'All' },
                 { id: 'THIS_MONTH', label: 'This Month' },
                 { id: 'LAST_MONTH', label: 'Last Month' },
                 { id: 'THIS_QTR', label: 'This Qtr' },
@@ -494,7 +746,7 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
               <input
                 type="date"
                 value={ledgerDateFrom}
-                onChange={e => setLedgerDateFrom(e.target.value)}
+                onChange={e => { setSelectedFy('CUSTOM'); setLedgerDateFrom(e.target.value); }}
                 className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold outline-none focus:border-blue-500"
                 title="From Date"
               />
@@ -502,7 +754,7 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
               <input
                 type="date"
                 value={ledgerDateTo}
-                onChange={e => setLedgerDateTo(e.target.value)}
+                onChange={e => { setSelectedFy('CUSTOM'); setLedgerDateTo(e.target.value); }}
                 className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold outline-none focus:border-blue-500"
                 title="To Date"
               />
@@ -602,8 +854,8 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
                </div>
                <div className="space-y-4">
                   <h4 className="text-[11px] font-black text-amber-600 uppercase tracking-[0.3em] border-l-4 border-amber-600 pl-4">Indirect Expenses ({periodLabel})</h4>
-                  {Array.from(new Set(filteredLedgerTransactions.filter(t => t.type === 'DEBIT' && t.category !== 'Purchase').map(t => t.category))).map(cat => {
-                    const amt = filteredLedgerTransactions.filter(t => t.category === cat && t.type === 'DEBIT').reduce((acc, t) => acc + t.amount, 0);
+                  {Array.from(new Set(filteredLedgerTransactions.filter(isExpenseTx).map(t => t.category))).map(cat => {
+                    const amt = filteredLedgerTransactions.filter(t => isExpenseTx(t) && t.category === cat).reduce((acc, t) => acc + t.amount, 0);
                     return <div key={cat} className="flex justify-between items-center py-2 border-b border-slate-50 text-sm italic"><span>{cat}</span><span>₹{amt.toLocaleString('en-IN')}</span></div>
                   })}
                </div>
@@ -695,8 +947,15 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
                         <div className="flex justify-between items-center"><span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">B2C Invoices ({gstSummaryData.b2cCount})</span><span className="font-black text-slate-900 tabular-nums">₹{gstSummaryData.b2cStats.total.toLocaleString('en-IN')}</span></div>
                         <div className="grid grid-cols-2 gap-4"><div className="p-4 bg-slate-50 rounded-2xl"><p className="text-[8px] font-black text-slate-400 uppercase mb-1">Taxable</p><p className="font-black text-xs text-slate-700 tabular-nums">₹{gstSummaryData.b2cStats.taxable.toLocaleString('en-IN')}</p></div><div className="p-4 bg-slate-50 rounded-2xl"><p className="text-[8px] font-black text-slate-400 uppercase mb-1">Total Tax</p><p className="font-black text-xs text-blue-600 tabular-nums">₹{gstSummaryData.b2cStats.totalTax.toLocaleString('en-IN')}</p></div></div>
                      </div>
+                     <div className="space-y-3 pt-5 border-t border-slate-50">
+                        <div className="flex justify-between items-center"><span className="text-[10px] font-black text-rose-500 uppercase tracking-widest">CDNR: Credit Notes ({gstSummaryData.creditNotes.length}) / Debit Notes ({gstSummaryData.debitNotes.length})</span><span className="font-black text-rose-600 tabular-nums">-₹{gstSummaryData.creditNoteStats.total.toLocaleString('en-IN')}</span></div>
+                        <div className="grid grid-cols-2 gap-4">
+                          <div className="p-3 bg-rose-50 rounded-2xl"><p className="text-[8px] font-black text-rose-400 uppercase mb-0.5">Sale Returns (Tax)</p><p className="font-black text-xs text-rose-700 tabular-nums">-₹{gstSummaryData.creditNoteStats.totalTax.toLocaleString('en-IN')}</p></div>
+                          <div className="p-3 bg-indigo-50 rounded-2xl"><p className="text-[8px] font-black text-indigo-400 uppercase mb-0.5">Pur. Returns (ITC Rev.)</p><p className="font-black text-xs text-indigo-700 tabular-nums">-₹{gstSummaryData.debitNoteStats.totalTax.toLocaleString('en-IN')}</p></div>
+                        </div>
+                     </div>
                      <div className="pt-5 border-t-2 border-slate-900 flex justify-between items-end">
-                        <p className="text-sm font-black uppercase text-slate-900">Total Outward Value</p>
+                        <p className="text-sm font-black uppercase text-slate-900">Net Outward Value</p>
                         <p className="text-3xl font-black text-emerald-600 tabular-nums">₹{gstSummaryData.outward.total.toLocaleString('en-IN')}</p>
                      </div>
                   </div>
@@ -857,6 +1116,265 @@ const Accounting: React.FC<AccountingProps> = ({ data, initialFilter }) => {
                     ₹{Math.abs(gstSummaryData.outwardSlabs.totals.totalTax - gstSummaryData.inwardSlabs.totals.totalTax).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </p>
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeReport === 'DAY_BOOK' && (
+          <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden">
+            <div className="p-6 border-b border-slate-100 bg-slate-50/60 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 no-print">
+              <div className="flex items-center gap-3">
+                <div className="p-3 bg-indigo-600 text-white rounded-2xl shadow-lg"><BookOpen size={20} /></div>
+                <div>
+                  <h3 className="text-lg font-black text-slate-900 uppercase tracking-tight">Day Book</h3>
+                  <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{filteredDayBook.length} vouchers • {periodLabel}</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={dayBookSearch}
+                    onChange={e => setDayBookSearch(e.target.value)}
+                    placeholder="Party / Voucher # / Ref..."
+                    className="pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none focus:border-indigo-500 w-52"
+                  />
+                </div>
+                {(['ALL', 'SALE', 'PURCHASE', 'CREDIT_NOTE', 'DEBIT_NOTE', 'RECEIPT', 'PAYMENT', 'CONTRA', 'JOURNAL', 'EXPENSE'] as const).map(vt => (
+                  <button
+                    key={vt}
+                    onClick={() => setDayBookType(vt)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all ${dayBookType === vt ? 'bg-indigo-600 text-white shadow' : 'bg-white border border-slate-200 text-slate-500 hover:text-slate-900'}`}
+                  >
+                    {vt.replace('_', ' ')}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b">
+                  <tr>
+                    <th className="px-6 py-4">Date</th>
+                    <th className="px-4 py-4">Voucher Type</th>
+                    <th className="px-4 py-4">Voucher #</th>
+                    <th className="px-4 py-4">Particulars</th>
+                    <th className="px-4 py-4">Mode / Ref</th>
+                    <th className="px-4 py-4 text-right">Debit (₹)</th>
+                    <th className="px-6 py-4 text-right">Credit (₹)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-50 text-xs">
+                  {filteredDayBook.map((entry: DayBookEntry) => (
+                    <tr key={entry.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="px-6 py-4 font-bold text-slate-500 tabular-nums whitespace-nowrap">{new Date(entry.date).toLocaleDateString('en-IN')}</td>
+                      <td className="px-4 py-4">
+                        <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                          entry.voucherType === 'SALE' || entry.voucherType === 'RECEIPT' ? 'bg-emerald-50 text-emerald-700' :
+                          entry.voucherType === 'CREDIT_NOTE' || entry.voucherType === 'DEBIT_NOTE' ? 'bg-rose-50 text-rose-700' :
+                          entry.voucherType === 'CONTRA' ? 'bg-teal-50 text-teal-700' :
+                          entry.voucherType === 'JOURNAL' ? 'bg-violet-50 text-violet-700' :
+                          'bg-slate-100 text-slate-700'
+                        }`}>
+                          {entry.voucherType.replace('_', ' ')}
+                        </span>
+                      </td>
+                      <td className="px-4 py-4 font-black text-slate-800 whitespace-nowrap">{entry.voucherNo}</td>
+                      <td className="px-4 py-4 font-semibold text-slate-700 max-w-sm truncate">{entry.particulars}</td>
+                      <td className="px-4 py-4 text-[10px] font-bold text-slate-500">{entry.mode || '—'}{entry.ref ? ` • ${entry.ref}` : ''}</td>
+                      <td className="px-4 py-4 text-right font-black text-rose-600 tabular-nums">{entry.debit > 0 ? `₹${entry.debit.toLocaleString('en-IN')}` : '—'}</td>
+                      <td className="px-6 py-4 text-right font-black text-emerald-600 tabular-nums">{entry.credit > 0 ? `₹${entry.credit.toLocaleString('en-IN')}` : '—'}</td>
+                    </tr>
+                  ))}
+                  {filteredDayBook.length === 0 && (
+                    <tr><td colSpan={7} className="py-16 text-center text-xs font-bold text-slate-400 uppercase tracking-widest">No vouchers found for current filters</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {activeReport === 'TRIAL_BALANCE' && (
+          <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden max-w-5xl mx-auto">
+            <div className="p-6 border-b border-slate-100 bg-slate-50/60 flex flex-wrap justify-between items-center gap-4">
+              <div className="flex items-center gap-3">
+                <div className="p-3 bg-violet-600 text-white rounded-2xl shadow-lg"><Scale size={20} /></div>
+                <div>
+                  <h3 className="text-lg font-black text-slate-900 uppercase tracking-tight">Trial Balance</h3>
+                  <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Period: {periodLabel}</p>
+                </div>
+              </div>
+              <div className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 ${Math.abs(trialBalance.diff) < 0.01 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'}`}>
+                {Math.abs(trialBalance.diff) < 0.01 ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                {Math.abs(trialBalance.diff) < 0.01 ? 'Dr / Cr Balanced' : `Opening Diff: ₹${Math.abs(trialBalance.diff).toLocaleString('en-IN')}`}
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b">
+                  <tr>
+                    <th className="px-6 py-4">Ledger Group</th>
+                    <th className="px-6 py-4">Particulars / Account</th>
+                    <th className="px-6 py-4 text-right">Debit (₹)</th>
+                    <th className="px-6 py-4 text-right">Credit (₹)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-50 text-xs">
+                  {trialBalance.rows.map((row, idx) => (
+                    <tr key={`${row.group}-${row.ledger}-${idx}`} className={`hover:bg-slate-50/70 ${row.group === 'Capital / Opening' ? 'bg-amber-50/40 italic' : ''}`}>
+                      <td className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider">{row.group}</td>
+                      <td className="px-6 py-4 font-bold text-slate-800">{row.ledger}</td>
+                      <td className="px-6 py-4 text-right font-black text-slate-900 tabular-nums">{row.debit > 0 ? `₹${row.debit.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}</td>
+                      <td className="px-6 py-4 text-right font-black text-slate-900 tabular-nums">{row.credit > 0 ? `₹${row.credit.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-slate-900 text-white text-xs font-black">
+                    <td colSpan={2} className="px-6 py-4 uppercase tracking-widest">Grand Total</td>
+                    <td className="px-6 py-4 text-right tabular-nums text-emerald-300">₹{trialBalance.totalDebit.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    <td className="px-6 py-4 text-right tabular-nums text-amber-300">₹{trialBalance.totalCredit.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {activeReport === 'CASH_BANK' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div onClick={() => setCashBankTab('CASH')} className={`p-6 rounded-3xl border-2 cursor-pointer transition-all ${cashBankTab === 'CASH' ? 'bg-teal-600 text-white border-teal-600 shadow-xl' : 'bg-white border-slate-200 hover:border-teal-300'}`}>
+                <p className={`text-[10px] font-black uppercase tracking-widest ${cashBankTab === 'CASH' ? 'text-teal-100' : 'text-slate-400'}`}>Cash-in-Hand Book</p>
+                <p className="text-3xl font-black tabular-nums mt-2">₹{cashAndBank.cashClosing.toLocaleString('en-IN')}</p>
+                <p className={`text-[10px] font-bold mt-1 ${cashBankTab === 'CASH' ? 'text-teal-100' : 'text-slate-400'}`}>{cashAndBank.cashEntries.length} cash entries</p>
+              </div>
+              <div onClick={() => setCashBankTab('BANK')} className={`p-6 rounded-3xl border-2 cursor-pointer transition-all ${cashBankTab === 'BANK' ? 'bg-blue-600 text-white border-blue-600 shadow-xl' : 'bg-white border-slate-200 hover:border-blue-300'}`}>
+                <p className={`text-[10px] font-black uppercase tracking-widest ${cashBankTab === 'BANK' ? 'text-blue-100' : 'text-slate-400'}`}>Bank / UPI / Cheque Book</p>
+                <p className="text-3xl font-black tabular-nums mt-2">₹{cashAndBank.bankClosing.toLocaleString('en-IN')}</p>
+                <p className={`text-[10px] font-bold mt-1 ${cashBankTab === 'BANK' ? 'text-blue-100' : 'text-slate-400'}`}>{cashAndBank.bankEntries.length} bank/UPI entries</p>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-6 border-b border-slate-100 bg-slate-50/60 flex items-center gap-3">
+                <Landmark className="text-teal-600" size={20} />
+                <h3 className="text-lg font-black text-slate-900 uppercase tracking-tight">
+                  {cashBankTab === 'CASH' ? 'Cash Book Register' : 'Bank / UPI / Cheque Register'}
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b">
+                    <tr>
+                      <th className="px-6 py-4">Date</th>
+                      <th className="px-4 py-4">Particulars</th>
+                      <th className="px-4 py-4">Mode / Ref</th>
+                      <th className="px-4 py-4 text-right">Inflow (₹)</th>
+                      <th className="px-4 py-4 text-right">Outflow (₹)</th>
+                      <th className="px-6 py-4 text-right">Balance (₹)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50 text-xs">
+                    {(cashBankTab === 'CASH' ? cashAndBank.cashEntries : cashAndBank.bankEntries).map(entry => (
+                      <tr key={entry.id} className="hover:bg-slate-50/70">
+                        <td className="px-6 py-4 font-bold text-slate-500 tabular-nums whitespace-nowrap">{new Date(entry.date).toLocaleDateString('en-IN')}</td>
+                        <td className="px-4 py-4 font-semibold text-slate-800 max-w-md truncate">{entry.particulars}</td>
+                        <td className="px-4 py-4 text-[10px] font-bold text-slate-500">{entry.mode} • {entry.ref}</td>
+                        <td className="px-4 py-4 text-right font-black text-emerald-600 tabular-nums">{entry.inflow > 0 ? `₹${entry.inflow.toLocaleString('en-IN')}` : '—'}</td>
+                        <td className="px-4 py-4 text-right font-black text-rose-600 tabular-nums">{entry.outflow > 0 ? `₹${entry.outflow.toLocaleString('en-IN')}` : '—'}</td>
+                        <td className={`px-6 py-4 text-right font-black tabular-nums ${entry.runningBalance >= 0 ? 'text-slate-900' : 'text-rose-600'}`}>₹{entry.runningBalance.toLocaleString('en-IN')}</td>
+                      </tr>
+                    ))}
+                    {(cashBankTab === 'CASH' ? cashAndBank.cashEntries : cashAndBank.bankEntries).length === 0 && (
+                      <tr><td colSpan={6} className="py-16 text-center text-xs font-bold text-slate-400 uppercase tracking-widest">No entries recorded in selected period</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeReport === 'AGING' && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-5 rounded-3xl border border-slate-200 shadow-sm no-print">
+              <div className="flex bg-slate-100 p-1 rounded-2xl">
+                <button
+                  onClick={() => { setAgingSide('RECEIVABLE'); setAgingBucketFilter('ALL'); }}
+                  className={`px-5 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${agingSide === 'RECEIVABLE' ? 'bg-rose-600 text-white shadow' : 'text-slate-500 hover:text-slate-800'}`}
+                >
+                  Receivable (Debtors)
+                </button>
+                <button
+                  onClick={() => { setAgingSide('PAYABLE'); setAgingBucketFilter('ALL'); }}
+                  className={`px-5 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${agingSide === 'PAYABLE' ? 'bg-blue-600 text-white shadow' : 'text-slate-500 hover:text-slate-800'}`}
+                >
+                  Payable (Creditors)
+                </button>
+              </div>
+              <div className="text-right">
+                <p className="text-[9px] font-black uppercase tracking-widest text-slate-400">Total Overdue / Open</p>
+                <p className="text-2xl font-black text-slate-900 tabular-nums">₹{agingReport.totalDue.toLocaleString('en-IN')}</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {(['0-30', '31-60', '61-90', '90+'] as AgingBucket[]).map(bucket => {
+                const isActive = agingBucketFilter === bucket;
+                const badgeColor = bucket === '90+' ? 'border-rose-300 bg-rose-50 text-rose-700' : bucket === '61-90' ? 'border-amber-300 bg-amber-50 text-amber-700' : bucket === '31-60' ? 'border-blue-300 bg-blue-50 text-blue-700' : 'border-emerald-300 bg-emerald-50 text-emerald-700';
+                return (
+                  <button
+                    key={bucket}
+                    onClick={() => setAgingBucketFilter(prev => (prev === bucket ? 'ALL' : bucket))}
+                    className={`p-5 rounded-3xl border-2 text-left transition-all ${isActive ? badgeColor + ' shadow-md scale-[1.02]' : 'bg-white border-slate-200 hover:border-slate-300'}`}
+                  >
+                    <p className="text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5"><Clock size={12} /> {bucket} Days</p>
+                    <p className="text-2xl font-black tabular-nums mt-2">₹{agingReport.buckets[bucket].toLocaleString('en-IN')}</p>
+                    <p className="text-[9px] font-bold opacity-70 mt-1">{agingReport.bills.filter(b => b.bucket === bucket).length} unpaid bill(s)</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="bg-slate-50 text-slate-400 font-black uppercase text-[10px] tracking-widest border-b">
+                    <tr>
+                      <th className="px-6 py-4">Bill #</th>
+                      <th className="px-4 py-4">Date</th>
+                      <th className="px-4 py-4">Party</th>
+                      <th className="px-4 py-4 text-center">Age</th>
+                      <th className="px-4 py-4 text-right">Bill Total (₹)</th>
+                      <th className="px-4 py-4 text-right">Paid (₹)</th>
+                      <th className="px-6 py-4 text-right">Pending Due (₹)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50 text-xs">
+                    {filteredAgingBills.map(b => (
+                      <tr key={b.invoiceId} className="hover:bg-slate-50/70">
+                        <td className="px-6 py-4 font-black text-slate-800">{b.invoiceNo}</td>
+                        <td className="px-4 py-4 font-bold text-slate-500 tabular-nums">{new Date(b.date).toLocaleDateString('en-IN')}</td>
+                        <td className="px-4 py-4 font-bold text-slate-700 uppercase">{b.partyName}</td>
+                        <td className="px-4 py-4 text-center">
+                          <span className={`px-2.5 py-1 rounded-full text-[9px] font-black uppercase ${b.bucket === '90+' ? 'bg-rose-100 text-rose-700' : b.bucket === '61-90' ? 'bg-amber-100 text-amber-700' : b.bucket === '31-60' ? 'bg-blue-100 text-blue-700' : 'bg-emerald-100 text-emerald-700'}`}>
+                            {b.ageDays}d ({b.bucket})
+                          </span>
+                        </td>
+                        <td className="px-4 py-4 text-right font-semibold text-slate-600 tabular-nums">₹{b.grandTotal.toLocaleString('en-IN')}</td>
+                        <td className="px-4 py-4 text-right font-semibold text-emerald-600 tabular-nums">₹{b.amountPaid.toLocaleString('en-IN')}</td>
+                        <td className="px-6 py-4 text-right font-black text-rose-600 tabular-nums">₹{b.dueAmount.toLocaleString('en-IN')}</td>
+                      </tr>
+                    ))}
+                    {filteredAgingBills.length === 0 && (
+                      <tr><td colSpan={7} className="py-16 text-center text-xs font-bold text-slate-400 uppercase tracking-widest">No pending bills in this aging bucket</td></tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>

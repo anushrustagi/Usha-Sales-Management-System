@@ -101,7 +101,7 @@ const Header: React.FC<HeaderProps> = ({ activeView, setActiveView, businessName
   const toggleFullscreen = () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen(); else document.exitFullscreen(); };
 
   return (
-    <header className="h-20 bg-white/80 backdrop-blur-xl border-b border-slate-200 flex items-center justify-between px-8 shrink-0 z-10 shadow-sm sticky top-0">
+    <header className="h-20 bg-white/80 backdrop-blur-xl border-b border-slate-200 flex items-center justify-between px-8 shrink-0 z-10 shadow-sm sticky top-0 no-print print:hidden">
       <div className="flex items-center gap-8">
         <div className="flex items-center gap-3 text-slate-400 pr-8 border-r border-slate-200">
           {data.companyProfile.logo ? (

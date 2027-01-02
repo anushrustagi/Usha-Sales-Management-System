@@ -23,6 +23,17 @@ export interface AuthState {
   isEnabled: boolean;
 }
 
+export type PrintPaperSize = 'A4' | 'A5' | 'THERMAL';
+
+export interface InvoicePrefixes {
+  sale?: string;
+  purchase?: string;
+  creditNote?: string;
+  debitNote?: string;
+  proforma?: string;
+  challan?: string;
+}
+
 export interface CompanyProfile {
   name: string;
   address: string;
@@ -33,11 +44,14 @@ export interface CompanyProfile {
   logo?: string;
   apiKey?: string; // New: AI API Key storage
   tagline?: string; // New: Invoice Header Tagline
+  defaultPrintSize?: PrintPaperSize;
+  invoicePrefixes?: InvoicePrefixes;
   bankDetails?: {   // New: Default Bank Details
     bankName: string;
     accNo: string;
     ifsc: string;
     branch: string;
+    upiId?: string; // Optional UPI ID (VPA) for invoice payment QR code
   };
 }
 
@@ -137,7 +151,8 @@ export interface Invoice {
   grandTotal: number;
   amountPaid: number;
   type: 'SALE' | 'PURCHASE';
-  subType?: 'TAX_INVOICE' | 'DELIVERY_CHALLAN' | 'PROFORMA_INVOICE';
+  subType?: 'TAX_INVOICE' | 'DELIVERY_CHALLAN' | 'PROFORMA_INVOICE' | 'CREDIT_NOTE' | 'DEBIT_NOTE';
+  againstInvoiceNo?: string; // Linked invoice # for Credit/Debit notes or Challan/Proforma conversion
   paymentMode: 'CASH' | 'BANK' | 'UPI' | 'CHEQUE';
   paymentRef?: string; // Transaction ID / UTR / Cheque No for received or paid payment
   // Enhanced Fields
@@ -150,6 +165,7 @@ export interface Invoice {
     accNo: string;
     ifsc: string;
     branch: string;
+    upiId?: string;
   };
   terms?: string;
   extraFields?: {
@@ -165,6 +181,12 @@ export interface Invoice {
   };
 }
 
+export interface BillAllocation {
+  invoiceId: string;
+  invoiceNo: string;
+  amount: number;
+}
+
 export interface Transaction {
   id: string;
   date: string;
@@ -172,10 +194,32 @@ export interface Transaction {
   amount: number;
   type: 'DEBIT' | 'CREDIT';
   category: string;
+  voucherType?: 'RECEIPT' | 'PAYMENT' | 'CONTRA' | 'JOURNAL';
   paymentMode?: 'CASH' | 'BANK' | 'UPI' | 'CHEQUE';
   paymentRef?: string;
   partyId?: string;
   partyName?: string;
+  billRefType?: 'AGAINST_REF' | 'ON_ACCOUNT' | 'ADVANCE';
+  billAllocations?: BillAllocation[];
+  fromAccount?: 'CASH' | 'BANK';
+  toAccount?: 'CASH' | 'BANK';
+  debitAccount?: string;
+  creditAccount?: string;
+}
+
+export interface PdcEntry {
+  id: string;
+  direction: 'RECEIVABLE' | 'PAYABLE';
+  partyId?: string;
+  partyName: string;
+  bankName: string;
+  chequeNo: string;
+  chequeDate: string; // YYYY-MM-DD
+  amount: number;
+  status: 'PENDING' | 'CLEARED' | 'BOUNCED';
+  remarks?: string;
+  createdAt: string;
+  clearedAt?: string;
 }
 
 export type CrmStage = 'NEW' | 'QUALIFIED' | 'PROPOSITION' | 'WON';
@@ -347,4 +391,5 @@ export interface AppData {
   seasonalCampaigns: SeasonalCampaign[];
   marketingLogs: MarketingLogEntry[];
   marketingSettings: MarketingAutomationSettings;
+  pdcEntries?: PdcEntry[];
 }

@@ -55,7 +55,7 @@ const Sidebar: React.FC<SidebarProps> = ({ activeView, setActiveView, isOpen, se
 
   return (
     <div 
-      className={`bg-slate-900 text-slate-300 transition-all duration-300 flex flex-col ${
+      className={`bg-slate-900 text-slate-300 transition-all duration-300 flex flex-col no-print print:hidden ${
         isOpen ? 'w-64' : 'w-20'
       } relative border-r border-slate-800 z-20`}
     >
